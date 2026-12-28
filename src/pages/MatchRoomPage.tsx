@@ -1,0 +1,1890 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { ArrowDown, ArrowLeft, ArrowUp, Award, Lock, MessageSquare, Search, Send, Sparkles, Volume2, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { apiJson } from '../lib/firebase.ts';
+import { formatOvers, formatRole, formatStage } from '../lib/format.ts';
+import { playNotifySound } from '../lib/notify-sound.ts';
+import { useSocketRoom } from '../hooks/useSocketRoom.ts';
+import { FranchiseBadge } from '../components/FranchiseBadge.tsx';
+import { VoiceRoomBar } from '../components/VoiceRoomBar.tsx';
+import { FieldVisualizer } from '../components/FieldVisualizer.tsx';
+import type { FieldPlacement, FieldPreset } from '../lib/fielding.ts';
+import type { MatchDelivery, MatchRow, Player, TeamWithFranchise } from '../types/app.ts';
+
+const PITCH_IMG = '/src/assets/images/pitch_conditions_aerial_1798386218743.jpg';
+
+interface MatchLineup {
+  id: number;
+  matchId: number;
+  teamId: number;
+  playingXiIds: number[];
+  captainId: number;
+  keeperId: number;
+  impactPlayerId: number | null;
+  impactPoolIds?: number[];
+}
+
+interface PlayerOfMatchSummary {
+  player: Player;
+  franchiseCode: string;
+  franchiseColor: string;
+  runsScored: number;
+  ballsFaced: number;
+  fours: number;
+  sixes: number;
+  wickets: number;
+  ballsBowled: number;
+  runsConceded: number;
+}
+
+interface PlayerStatRow {
+  stat: {
+    teamId: number;
+    playerId: number;
+    runsScored: number;
+    ballsFaced: number;
+    fours: number;
+    sixes: number;
+    isOut: boolean;
+    dismissalText: string;
+    ballsBowled: number;
+    runsConceded: number;
+    wickets: number;
+    maidens: number;
+  };
+  player: Player;
+}
+
+interface ChatMsg {
+  id: number;
+  body: string;
+  createdAt: string;
+  userId: number;
+  displayName: string;
+}
+
+interface MatchDetail {
+  match: MatchRow;
+  homeTeam: TeamWithFranchise | null;
+  awayTeam: TeamWithFranchise | null;
+  lineups: MatchLineup[];
+  deliveries: MatchDelivery[];
+  stats: PlayerStatRow[];
+  homeSquad: Player[];
+  awaySquad: Player[];
+  myTeamId: number | null;
+  isHost?: boolean;
+  homeIsAi?: boolean;
+  awayIsAi?: boolean;
+  canQuickSim?: boolean;
+  canAccessPrivateChat?: boolean;
+  tournamentName?: string;
+  tournamentStatus?: string;
+  impactPlayerEnabled?: boolean;
+  playerOfMatch?: PlayerOfMatchSummary | null;
+  onlineUserIds: number[];
+}
+
+export function MatchRoomPage({
+  matchId,
+  onNavigate,
+}: {
+  matchId: number;
+  onNavigate: (path: string) => void;
+}) {
+  const { dbUser } = useAuth();
+  const [data, setData] = useState<MatchDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [subTab, setSubTab] = useState<'live' | 'scorecard' | 'commentary'>('live');
+
+  // Playing XI draft state
+  const [xiIds, setXiIds] = useState<number[]>([]);
+  const [captainId, setCaptainId] = useState<number>(0);
+  const [keeperId, setKeeperId] = useState<number>(0);
+  const [impactPlayerId, setImpactPlayerId] = useState<number | null>(null);
+  const [impactPoolIds, setImpactPoolIds] = useState<number[]>([]);
+  const [xiInitialized, setXiInitialized] = useState(false);
+
+  // Openers & Live Impact Sub state
+  const [openerStrikerId, setOpenerStrikerId] = useState<number | null>(null);
+  const [openerNonStrikerId, setOpenerNonStrikerId] = useState<number | null>(null);
+  const [impactOutId, setImpactOutId] = useState<number>(0);
+  const [impactInId, setImpactInId] = useState<number>(0);
+
+  // Playing XI builder UX controls
+  const [xiSearch, setXiSearch] = useState('');
+  const [xiRoleFilter, setXiRoleFilter] = useState<'all' | Player['role']>('all');
+  const [xiOriginFilter, setXiOriginFilter] = useState<'all' | 'domestic' | 'overseas'>('all');
+  const [showOpponentSquad, setShowOpponentSquad] = useState(false);
+
+  // Feedback notice for skips & lineup saves
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [skippingMode, setSkippingMode] = useState<'over' | 'innings' | null>(null);
+
+  // Chat sessions (Private Match Chat + League Chat)
+  const [chatTab, setChatTab] = useState<'private' | 'league'>('private');
+  const [privateMsgs, setPrivateMsgs] = useState<ChatMsg[]>([]);
+  const [leagueMsgs, setLeagueMsgs] = useState<ChatMsg[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [canPostLeague, setCanPostLeague] = useState(false);
+
+  const load = useCallback(() => {
+    apiJson<MatchDetail>(`/api/matches/${matchId}`)
+      .then((res) => {
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load match.'))
+      .finally(() => setLoading(false));
+  }, [matchId]);
+
+  const loadPrivateChat = useCallback(() => {
+    if (!dbUser) return;
+    apiJson<{ messages: ChatMsg[] }>(`/api/matches/${matchId}/messages`)
+      .then((res) => setPrivateMsgs(res.messages))
+      .catch(() => {});
+  }, [matchId, dbUser]);
+
+  const loadLeagueChat = useCallback((tid: number) => {
+    if (!dbUser) return;
+    apiJson<{ messages: ChatMsg[]; canPost: boolean }>(`/api/tournaments/${tid}/messages`)
+      .then((res) => {
+        setLeagueMsgs(res.messages);
+        setCanPostLeague(res.canPost);
+      })
+      .catch(() => {});
+  }, [dbUser]);
+
+  useEffect(() => {
+    setXiInitialized(false);
+    setImpactPoolIds([]);
+    setOpenerStrikerId(null);
+    setOpenerNonStrikerId(null);
+    setImpactOutId(0);
+    setImpactInId(0);
+    setStatusNotice(null);
+    setShowOpponentSquad(false);
+    setPrivateMsgs([]);
+    setLeagueMsgs([]);
+    setChatError(null);
+  }, [matchId]);
+
+  useEffect(() => {
+    load();
+  }, [load, dbUser]);
+
+  useEffect(() => {
+    if (!data || !dbUser) return;
+    if (data.canAccessPrivateChat) {
+      loadPrivateChat();
+    } else {
+      setChatTab('league');
+    }
+    loadLeagueChat(data.match.tournamentId);
+  }, [data?.match.tournamentId, data?.canAccessPrivateChat, dbUser, loadPrivateChat, loadLeagueChat]);
+
+  const prevStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const curStatus = data?.match.status ?? null;
+    if (prevStatusRef.current && prevStatusRef.current !== 'completed' && curStatus === 'completed' && data) {
+      const myTeamIdLocal = data.myTeamId;
+      const winId = data.match.winnerTeamId;
+      if (myTeamIdLocal && winId) {
+        if (winId === myTeamIdLocal) {
+          playNotifySound('victory_anthem');
+        } else {
+          playNotifySound('defeat_sting');
+        }
+      } else {
+        playNotifySound('victory_anthem');
+      }
+    }
+    prevStatusRef.current = curStatus;
+  }, [data]);
+
+  useSocketRoom(`match:${matchId}`, dbUser?.id, (msg) => {
+    if (msg.type === 'match_update' || msg.type === 'presence') {
+      load();
+    } else if (msg.type === 'match_chat_message' && msg.payload) {
+      const incoming = msg.payload as ChatMsg;
+      setPrivateMsgs((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+    }
+  });
+
+  useSocketRoom(data ? `tournament:${data.match.tournamentId}` : null, dbUser?.id, (msg) => {
+    if (msg.type === 'chat_message' && msg.payload) {
+      const incoming = msg.payload as ChatMsg;
+      setLeagueMsgs((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+    }
+  });
+
+  const handleSendChat = async (e: FormEvent) => {
+    e.preventDefault();
+    const body = chatInput.trim();
+    if (!body || !data) return;
+    setChatError(null);
+    try {
+      if (chatTab === 'private') {
+        const res = await apiJson<{ message: ChatMsg }>(`/api/matches/${matchId}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({ body }),
+        });
+        setPrivateMsgs((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      } else {
+        const res = await apiJson<{ message: ChatMsg }>(`/api/tournaments/${data.match.tournamentId}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({ body }),
+        });
+        setLeagueMsgs((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      }
+      setChatInput('');
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Unable to send message.');
+    }
+  };
+
+  const handleQuickSim = async () => {
+    setStatusNotice(null);
+    const res = await act<{ simulated?: boolean }>(`/api/matches/${matchId}/sim-ai`);
+    if (res?.simulated) {
+      setStatusNotice('Match simulated to completion.');
+      setSubTab('scorecard');
+    }
+  };
+
+  const buildSmartBestXi = (squad: Player[]) => {
+    const picked: Player[] = [];
+    let os = 0;
+    const canAdd = (p: Player) =>
+      picked.length < 11 && !picked.some((x) => x.id === p.id) && (!p.isOverseas || os < 4);
+    const add = (p: Player | undefined) => {
+      if (!p || !canAdd(p)) return false;
+      picked.push(p);
+      if (p.isOverseas) os++;
+      return true;
+    };
+
+    const byOverall = [...squad].sort((a, b) => b.overallRating - a.overallRating);
+    const byBat = [...squad].sort((a, b) => b.battingRating - a.battingRating);
+    const byBowl = [...squad].sort((a, b) => b.bowlingRating - a.bowlingRating);
+
+    // 1. At least one wicketkeeper
+    add(byOverall.find((p) => p.role === 'wicketkeeper'));
+    // 2. Core batters (up to 3 specialist batters)
+    let battersAdded = 0;
+    for (const p of byBat) {
+      if (battersAdded >= 3) break;
+      if (p.role === 'batter' && add(p)) battersAdded++;
+    }
+    // 3. Bowling attack (ensure at least 5 players with solid bowling)
+    const bowlingCount = () =>
+      picked.filter((p) => p.role === 'bowler' || p.role === 'all_rounder' || p.bowlingRating >= 60).length;
+    for (const p of byBowl) {
+      if (bowlingCount() >= 5) break;
+      if (p.role === 'bowler' || p.role === 'all_rounder') add(p);
+    }
+    // 4. Fill remaining spots with highest overall rating respecting <= 4 overseas
+    for (const p of byOverall) {
+      if (picked.length >= 11) break;
+      add(p);
+    }
+
+    // Arrange batting order logically: batters & keepers first, then all-rounders, then bowlers
+    const orderRank = (p: Player) =>
+      p.role === 'batter' || p.role === 'wicketkeeper' ? 0 : p.role === 'all_rounder' ? 1 : 2;
+    const ordered = [...picked].sort((a, b) => {
+      const rankDiff = orderRank(a) - orderRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return b.battingRating - a.battingRating;
+    });
+
+    const bestCap = [...ordered].sort((a, b) => b.overallRating - a.overallRating)[0]?.id ?? 0;
+    const bestWk =
+      ordered.filter((p) => p.role === 'wicketkeeper').sort((a, b) => b.overallRating - a.overallRating)[0]?.id ??
+      ordered[0]?.id ??
+      0;
+
+    return {
+      ids: ordered.map((p) => p.id),
+      captain: bestCap,
+      keeper: bestWk,
+    };
+  };
+
+  // Pre-fill Playing XI editor from saved lineup or sensible squad default
+  useEffect(() => {
+    if (!data || xiInitialized || !data.myTeamId) return;
+    const saved = data.lineups.find((l) => l.teamId === data.myTeamId);
+    const mySquad = data.myTeamId === data.match.homeTeamId ? data.homeSquad : data.awaySquad;
+    if (saved) {
+      setXiIds(saved.playingXiIds);
+      setCaptainId(saved.captainId);
+      setKeeperId(saved.keeperId);
+      setImpactPlayerId(saved.impactPlayerId);
+      const pool =
+        Array.isArray(saved.impactPoolIds) && saved.impactPoolIds.length > 0
+          ? saved.impactPoolIds
+          : saved.impactPlayerId
+            ? [saved.impactPlayerId]
+            : [];
+      setImpactPoolIds(pool);
+      setXiInitialized(true);
+    } else if (mySquad.length >= 11) {
+      const smart = buildSmartBestXi(mySquad);
+      setXiIds(smart.ids);
+      setCaptainId(smart.captain);
+      setKeeperId(smart.keeper);
+      const defaultPool = [...mySquad]
+        .filter((p) => !smart.ids.includes(p.id))
+        .sort((a, b) => b.overallRating - a.overallRating)
+        .slice(0, 5)
+        .map((p) => p.id);
+      setImpactPoolIds(defaultPool);
+      setImpactPlayerId(defaultPool[0] ?? null);
+      setXiInitialized(true);
+    }
+  }, [data, xiInitialized]);
+
+  const act = async <T = Record<string, unknown>,>(url: string, body?: object): Promise<T | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiJson<T>(url, {
+        method: 'POST',
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      load();
+      return res;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed.');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSkipAction = async (mode: 'over' | 'innings') => {
+    setSkippingMode(mode);
+    setStatusNotice(null);
+    const res = await act<{
+      approved?: boolean;
+      waitingForOpponent?: boolean;
+      ballsSimulated?: number;
+      stoppedReason?: string;
+    }>(`/api/matches/${matchId}/skip-request`, { mode });
+    setSkippingMode(null);
+    if (!res) return;
+    if (res.waitingForOpponent) {
+      setStatusNotice(`Skip ${mode === 'over' ? 'over' : 'innings'} request sent — waiting for opponent approval.`);
+    } else if (res.approved) {
+      const count = res.ballsSimulated ?? 0;
+      const reason =
+        res.stoppedReason === 'match_complete'
+          ? 'match complete'
+          : res.stoppedReason === 'innings_complete'
+            ? 'innings complete'
+            : res.stoppedReason === 'over_complete'
+              ? 'over complete'
+              : 'done';
+      setStatusNotice(`Skipped ${count} deliver${count === 1 ? 'y' : 'ies'} — ${reason}.`);
+      if (res.stoppedReason === 'innings_complete' || res.stoppedReason === 'match_complete') {
+        setSubTab('scorecard');
+      }
+    }
+  };
+
+  const handleSkipRespond = async (approve: boolean) => {
+    if (approve) setSkippingMode(data?.match.liveState?.skipRequest?.mode ?? 'innings');
+    setStatusNotice(null);
+    const res = await act<{
+      approved?: boolean;
+      ballsSimulated?: number;
+      stoppedReason?: string;
+    }>(`/api/matches/${matchId}/skip-respond`, { approve });
+    setSkippingMode(null);
+    if (!res) return;
+    if (!approve) {
+      setStatusNotice('Skip request declined.');
+      return;
+    }
+    const count = res.ballsSimulated ?? 0;
+    const reason =
+      res.stoppedReason === 'match_complete'
+        ? 'match complete'
+        : res.stoppedReason === 'innings_complete'
+          ? 'innings complete'
+          : res.stoppedReason === 'over_complete'
+            ? 'over complete'
+            : 'done';
+    setStatusNotice(`Skipped ${count} deliver${count === 1 ? 'y' : 'ies'} — ${reason}.`);
+    if (res.stoppedReason === 'innings_complete' || res.stoppedReason === 'match_complete') {
+      setSubTab('scorecard');
+    }
+  };
+
+  if (loading) {
+    return <div className="p-8 bg-[#142038] border border-cyan-500/20 rounded-xl text-sm text-slate-400">Loading match room...</div>;
+  }
+  if (!data) {
+    return <div className="p-8 bg-[#142038] border border-red-500/35 rounded-xl text-sm text-red-400">{error ?? 'Match not found.'}</div>;
+  }
+
+  const {
+    match,
+    homeTeam,
+    awayTeam,
+    lineups,
+    deliveries,
+    stats,
+    homeSquad,
+    awaySquad,
+    myTeamId,
+    isHost = false,
+    canQuickSim = false,
+    canAccessPrivateChat = false,
+    tournamentName = 'League',
+    onlineUserIds,
+  } = data;
+  const allPlayersMap = new Map<number, Player>();
+  for (const p of [...homeSquad, ...awaySquad]) allPlayersMap.set(p.id, p);
+
+  const isHomeOwner = myTeamId !== null && myTeamId === match.homeTeamId;
+  const isAwayOwner = myTeamId !== null && myTeamId === match.awayTeamId;
+  const myTeamWrapped = isHomeOwner ? homeTeam : isAwayOwner ? awayTeam : null;
+  const mySquad = isHomeOwner ? homeSquad : isAwayOwner ? awaySquad : [];
+  const opponentSquad = isHomeOwner ? awaySquad : isAwayOwner ? homeSquad : [];
+  const opponentTeam = isHomeOwner ? awayTeam : isAwayOwner ? homeTeam : null;
+  const myXiConfirmed = isHomeOwner ? match.homeXiConfirmed : isAwayOwner ? match.awayXiConfirmed : false;
+
+  const live = match.liveState;
+  const battingTeam = live ? (live.battingTeamId === match.homeTeamId ? homeTeam : awayTeam) : null;
+  const bowlingTeam = live ? (live.bowlingTeamId === match.homeTeamId ? homeTeam : awayTeam) : null;
+  const tossWinner = match.tossWinnerTeamId === match.homeTeamId ? homeTeam : match.tossWinnerTeamId === match.awayTeamId ? awayTeam : null;
+
+  const pending = live?.pendingDecision ?? null;
+  const isMyPendingDecision = Boolean(pending && myTeamId === pending.teamId);
+  const skipReq = live?.skipRequest ?? null;
+  const isIncomingSkipReq = Boolean(skipReq && myTeamId && skipReq.requestedByTeamId !== myTeamId);
+
+  const toggleXiPlayer = (p: Player) => {
+    if (xiIds.includes(p.id)) {
+      const next = xiIds.filter((id) => id !== p.id);
+      setXiIds(next);
+      if (captainId === p.id) setCaptainId(next[0] ?? 0);
+      if (keeperId === p.id) setKeeperId(next[0] ?? 0);
+    } else if (xiIds.length < 11) {
+      setXiIds([...xiIds, p.id]);
+      if (impactPlayerId === p.id) setImpactPlayerId(null);
+      if (impactPoolIds.includes(p.id)) setImpactPoolIds(impactPoolIds.filter((id) => id !== p.id));
+      if (!captainId) setCaptainId(p.id);
+      if (!keeperId && p.role === 'wicketkeeper') setKeeperId(p.id);
+    }
+  };
+
+  const toggleImpactContender = (pid: number) => {
+    setImpactPoolIds((prev) => {
+      if (prev.includes(pid)) {
+        const next = prev.filter((id) => id !== pid);
+        if (impactPlayerId === pid) setImpactPlayerId(next[0] ?? null);
+        return next;
+      }
+      if (prev.length >= 5) return prev;
+      const next = [...prev, pid];
+      if (!impactPlayerId) setImpactPlayerId(pid);
+      return next;
+    });
+  };
+
+  const moveOrder = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= xiIds.length) return;
+    const copy = [...xiIds];
+    [copy[idx], copy[target]] = [copy[target], copy[idx]];
+    setXiIds(copy);
+  };
+
+  const selectedPlayers = xiIds.map((id) => allPlayersMap.get(id)).filter((p): p is Player => Boolean(p));
+  const selectedOverseas = selectedPlayers.filter((p) => p.isOverseas).length;
+  const selectedKeepers = selectedPlayers.filter((p) => p.role === 'wicketkeeper').length;
+  const selectedBowlers = selectedPlayers.filter(
+    (p) => p.role === 'bowler' || p.role === 'all_rounder' || p.bowlingRating >= 60,
+  ).length;
+  const benchPlayers = [...mySquad]
+    .filter((p) => !xiIds.includes(p.id))
+    .sort((a, b) => b.overallRating - a.overallRating);
+
+  const filteredMySquad = [...mySquad]
+    .filter((p) => {
+      if (xiRoleFilter !== 'all' && p.role !== xiRoleFilter) return false;
+      if (xiOriginFilter === 'domestic' && p.isOverseas) return false;
+      if (xiOriginFilter === 'overseas' && !p.isOverseas) return false;
+      if (xiSearch.trim()) {
+        const q = xiSearch.trim().toLowerCase();
+        return p.name.toLowerCase().includes(q) || p.country.toLowerCase().includes(q);
+      }
+      return true;
+    })
+    .sort((a, b) => b.overallRating - a.overallRating);
+
+  const slotLabel = (idx: number) => {
+    if (idx < 2) return 'Opener';
+    if (idx < 4) return 'Top Order';
+    if (idx < 6) return 'Middle';
+    if (idx < 8) return 'Finisher';
+    return 'Bowler';
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          onClick={() => onNavigate(`/tournaments/${match.tournamentId}`)}
+          className="inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-white"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          Back to Tournament Hub
+        </button>
+        <div className="text-xs text-slate-400">
+          Match {match.matchNumber} · {formatStage(match.stage)} · {match.venue} · Pitch: {match.pitchType} · Weather: {match.weather}
+        </div>
+      </div>
+
+      {error && <div className="p-3.5 rounded-lg bg-red-500/12 border border-red-500/35 text-sm text-red-400">{error}</div>}
+      {statusNotice && (
+        <div className="p-3 rounded-lg bg-emerald-500/12 border border-emerald-500/35 text-sm text-emerald-200 flex items-center justify-between gap-3">
+          <span>{statusNotice}</span>
+          <button
+            type="button"
+            onClick={() => setStatusNotice(null)}
+            className="text-emerald-400 hover:text-emerald-950 p-0.5"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Match Header / Live Broadcast Scoreboard */}
+      <section className="relative rounded-xl overflow-hidden bg-[#111C33] text-white">
+        <img
+          src={PITCH_IMG}
+          alt="Aerial cricket stadium oval and pitch"
+          referrerPolicy="no-referrer"
+          className="absolute inset-0 w-full h-full object-cover opacity-25"
+        />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#111C33] via-[#111C33]/90 to-[#111C33]/80" />
+
+        <div className="relative z-10 p-6 sm:p-8 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-6">
+            <div className="flex items-center gap-4">
+              {homeTeam && (
+                <FranchiseBadge code={homeTeam.franchise.code} primaryColor={homeTeam.franchise.primaryColor} textColor={homeTeam.franchise.textColor} size="lg" />
+              )}
+              <div>
+                <p className="text-xs text-slate-300">{homeTeam?.franchise.name ?? 'TBD'}</p>
+                <p className="text-2xl font-mono font-bold tabular-nums">{match.homeScoreText ?? '—'}</p>
+              </div>
+            </div>
+
+            <div className="text-center">
+              {live && match.status === 'in_progress' ? (
+                <>
+                  <p className="text-xs text-emerald-300 font-medium">
+                    {live.inningsNumber >= 3 ? 'Super Over' : `Innings ${live.inningsNumber}`} · {battingTeam?.franchise.code} batting
+                  </p>
+                  <p className="text-4xl sm:text-5xl font-mono font-bold tabular-nums tracking-tight mt-1">
+                    {live.runs}/{live.wickets}
+                  </p>
+                  <p className="text-sm font-mono tabular-nums text-slate-300 mt-1">
+                    Overs {formatOvers(live.legalBalls)} / {live.inningsNumber >= 3 ? 1 : match.oversLimit}
+                    {live.target !== null && ` · Need ${Math.max(0, live.target - live.runs)} off ${Math.max(0, (live.inningsNumber >= 3 ? 1 : match.oversLimit) * 6 - live.legalBalls)}`}
+                  </p>
+                </>
+              ) : (
+                <div className="flex flex-col items-center gap-2">
+                  <p className="text-sm font-semibold text-amber-300">
+                    {match.status === 'completed' ? match.resultSummary : formatStage(match.status === 'toss' ? 'Toss' : 'Pre-Match Lobby')}
+                  </p>
+                  {match.status === 'completed' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const won = myTeamId && match.winnerTeamId === myTeamId;
+                        playNotifySound(won || !myTeamId ? 'victory_anthem' : 'defeat_sting');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-[11px] font-bold text-cyan-200 transition-colors"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      {myTeamId && match.winnerTeamId === myTeamId
+                        ? 'Play Victory Anthem'
+                        : myTeamId && match.winnerTeamId && match.winnerTeamId !== myTeamId
+                          ? 'Play Match Result Sound'
+                          : 'Play Finale Fanfare'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="text-right">
+                <p className="text-xs text-slate-300">{awayTeam?.franchise.name ?? 'TBD'}</p>
+                <p className="text-2xl font-mono font-bold tabular-nums">{match.awayScoreText ?? '—'}</p>
+              </div>
+              {awayTeam && (
+                <FranchiseBadge code={awayTeam.franchise.code} primaryColor={awayTeam.franchise.primaryColor} textColor={awayTeam.franchise.textColor} size="lg" />
+              )}
+            </div>
+          </div>
+
+          {live && (
+            <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-4">
+              <p className="text-sm text-slate-200 max-w-2xl">
+                {live.freeHit && <span className="font-bold text-amber-300 mr-2">FREE HIT</span>}
+                {live.lastEventText}
+              </p>
+              <div className="flex items-center gap-1.5 font-mono text-xs">
+                {live.currentOverBalls.slice(-6).map((tag, i) => (
+                  <span
+                    key={i}
+                    className={`w-8 h-8 rounded-md flex items-center justify-center font-bold border ${
+                      tag === 'W'
+                        ? 'bg-red-600/90 border-red-400 text-white'
+                        : tag === '4' || tag === '6'
+                          ? 'bg-[#0D6E4F] border-emerald-400 text-white'
+                          : 'bg-white/10 border-white/15 text-slate-200'
+                    }`}
+                  >
+                    {tag}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {dbUser && (myTeamId !== null || isHost) && (
+            <div className="pt-4 border-t border-white/10">
+              <VoiceRoomBar
+                room={`voice:match:${matchId}`}
+                label="Match Voice Room — Active Participants"
+                userId={dbUser.id}
+                displayName={myTeamWrapped ? `${dbUser.displayName} (${myTeamWrapped.franchise.code})` : `${dbUser.displayName} (Host)`}
+                tone="dark"
+              />
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* PRE-MATCH LOBBY & PLAYING XI SELECTION */}
+      {(match.status === 'scheduled' || match.status === 'lobby') && (
+        <div className="space-y-6">
+          {canQuickSim && (
+            <div className="bg-[#0F192D]/85 border border-cyan-500/20 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-400">
+                {data.homeIsAi && data.awayIsAi
+                  ? 'Host control: both franchises are managed by AI. You can simulate this entire match instantly.'
+                  : 'Playing against an AI franchise — you can simulate this match instantly or play ball-by-ball.'}
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleQuickSim}
+                className="px-4 py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+              >
+                {busy ? 'Simulating...' : 'Quick Sim AI'}
+              </button>
+            </div>
+          )}
+          {/* Ready Lobby Status */}
+          <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-6 grid md:grid-cols-2 gap-6">
+            {[
+              { label: 'Home Franchise', tw: homeTeam, xi: match.homeXiConfirmed, ready: match.homeReady, isMine: isHomeOwner },
+              { label: 'Away Franchise', tw: awayTeam, xi: match.awayXiConfirmed, ready: match.awayReady, isMine: isAwayOwner },
+            ].map(({ label, tw, xi, ready, isMine }, idx) => {
+              const ownerOnline = tw?.team.ownerUserId ? onlineUserIds.includes(tw.team.ownerUserId) : false;
+              const isAiControlled = Boolean(tw?.team.isAi || tw?.team.aiTakeoverActive);
+              const canToggleReady = match.status === 'scheduled' || match.status === 'lobby';
+              return (
+                <div key={idx} className="p-4 rounded-lg border border-cyan-500/20 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    {tw && <FranchiseBadge code={tw.franchise.code} primaryColor={tw.franchise.primaryColor} textColor={tw.franchise.textColor} />}
+                    <div>
+                      <p className="text-[11px] text-slate-400">{label}</p>
+                      <p className="text-sm font-bold text-slate-100">{tw?.franchise.name ?? 'TBD'}</p>
+                      <p className="text-xs text-slate-400">
+                        {isAiControlled
+                          ? tw?.team.aiTakeoverActive
+                            ? 'AI Takeover (Auto-Ready)'
+                            : 'AI Franchise (Auto-Ready)'
+                          : `${ownerOnline ? 'Online' : 'Offline'} · XI ${xi ? 'Confirmed' : 'Pending'} · ${ready ? 'READY' : 'Not Ready'}`}
+                      </p>
+                      {isMine && !isAiControlled && !xi && !ready && (
+                        <p className="text-[11px] text-amber-400 font-medium mt-0.5">
+                          Confirm your Playing XI below before pressing Ready.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  {isMine && !isAiControlled && canToggleReady && (
+                    <button
+                      disabled={busy || (!xi && !ready)}
+                      onClick={() => act(`/api/matches/${matchId}/ready`, { ready: !ready })}
+                      title={!xi && !ready ? 'Confirm Playing XI first' : undefined}
+                      className={`px-4 py-2 text-xs font-semibold rounded-lg whitespace-nowrap disabled:opacity-40 ${
+                        ready
+                          ? 'bg-slate-700 text-slate-200 hover:bg-slate-600'
+                          : 'bg-[#0D6E4F] text-white hover:bg-[#09573E]'
+                      }`}
+                    >
+                      {ready ? 'Cancel Ready' : 'READY'}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Playing XI Builder for Human Owner */}
+          {myTeamId && (
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-100">Select Playing XI & Batting Order</h2>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400 tabular-nums">
+                    <span>
+                      XI:{' '}
+                      <strong className={xiIds.length === 11 ? 'text-emerald-400' : 'text-slate-100'}>
+                        {xiIds.length}/11
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Overseas:{' '}
+                      <strong className={selectedOverseas <= 4 ? 'text-emerald-400' : 'text-red-400'}>
+                        {selectedOverseas}/4
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Keepers:{' '}
+                      <strong className={selectedKeepers >= 1 ? 'text-emerald-400' : 'text-amber-400'}>
+                        {selectedKeepers}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Bowling options:{' '}
+                      <strong className={selectedBowlers >= 5 ? 'text-emerald-400' : 'text-amber-400'}>
+                        {selectedBowlers}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      C:{' '}
+                      <strong className="text-slate-100">
+                        {captainId ? allPlayersMap.get(captainId)?.name ?? 'Set' : 'Unset'}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      WK:{' '}
+                      <strong className="text-slate-100">
+                        {keeperId ? allPlayersMap.get(keeperId)?.name ?? 'Set' : 'Unset'}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={mySquad.length < 11}
+                    onClick={() => {
+                      const smart = buildSmartBestXi(mySquad);
+                      setXiIds(smart.ids);
+                      setCaptainId(smart.captain);
+                      setKeeperId(smart.keeper);
+                      const cleanedPool = impactPoolIds.filter((id) => !smart.ids.includes(id));
+                      const nextPool =
+                        cleanedPool.length > 0
+                          ? cleanedPool
+                          : [...mySquad]
+                              .filter((p) => !smart.ids.includes(p.id))
+                              .sort((a, b) => b.overallRating - a.overallRating)
+                              .slice(0, 5)
+                              .map((p) => p.id);
+                      setImpactPoolIds(nextPool);
+                      setImpactPlayerId(nextPool[0] ?? null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                    Auto-Select Best XI
+                  </button>
+                  <button
+                    type="button"
+                    disabled={xiIds.length === 0}
+                    onClick={() => {
+                      setXiIds([]);
+                      setCaptainId(0);
+                      setKeeperId(0);
+                    }}
+                    className="px-3 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-300 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowOpponentSquad((v) => !v)}
+                    className={`px-3 py-2 border text-xs font-semibold rounded-lg whitespace-nowrap ${
+                      showOpponentSquad
+                        ? 'border-emerald-500/60 bg-slate-700/90 text-white'
+                        : 'border-slate-700 hover:bg-slate-800/80 text-slate-300'
+                    }`}
+                  >
+                    {showOpponentSquad ? 'My Squad' : 'Opponent Squad'}
+                  </button>
+                  <button
+                    disabled={busy || xiIds.length !== 11 || selectedOverseas > 4 || !captainId || !keeperId}
+                    onClick={async () => {
+                      const res = await act(`/api/matches/${matchId}/lineup`, {
+                        playingXiIds: xiIds,
+                        captainId,
+                        keeperId,
+                        impactPlayerId: impactPoolIds[0] ?? impactPlayerId ?? null,
+                        impactPoolIds,
+                      });
+                      if (res) setStatusNotice('Playing XI and Impact Player contenders saved. Click READY when set.');
+                    }}
+                    className="px-5 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {myXiConfirmed ? 'Update Playing XI' : 'Confirm Playing XI'}
+                  </button>
+                </div>
+              </div>
+
+              {selectedOverseas > 4 && (
+                <div className="p-3 rounded-lg bg-red-500/12 border border-red-500/35 text-xs text-red-400">
+                  A maximum of 4 overseas players are allowed in the Playing XI. Remove {selectedOverseas - 4} overseas player{selectedOverseas - 4 === 1 ? '' : 's'} to confirm.
+                </div>
+              )}
+
+              <div className="grid lg:grid-cols-12 gap-6">
+                {/* Batting Order List */}
+                <div className="lg:col-span-6 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-semibold text-slate-300">
+                      Batting Order ({xiIds.length}/11)
+                    </h3>
+                    <span className="text-[11px] text-slate-400">
+                      Use arrows to reorder · C = Captain · WK = Keeper
+                    </span>
+                  </div>
+
+                  {xiIds.length === 0 ? (
+                    <div className="border border-dashed border-slate-700 rounded-lg p-8 text-center text-xs text-slate-400">
+                      No players selected yet. Pick players from your squad or use Auto-Select Best XI.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-cyan-500/15 border border-cyan-500/20 rounded-lg">
+                      {xiIds.map((pid, idx) => {
+                        const p = allPlayersMap.get(pid);
+                        if (!p) return null;
+                        return (
+                          <div key={pid} className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-slate-800/50">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className="font-mono text-slate-400 w-5 text-right tabular-nums shrink-0">
+                                {idx + 1}.
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-semibold text-slate-100 truncate">{p.name}</span>
+                                  {p.isOverseas && (
+                                    <span className="text-[10px] font-semibold text-amber-400 shrink-0">OS</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                                  <span>{slotLabel(idx)}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{formatRole(p.role)}</span>
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="hidden sm:inline font-mono text-[11px] text-slate-400 tabular-nums mr-1.5">
+                                B{p.battingRating}/W{p.bowlingRating}
+                              </span>
+                              <button
+                                type="button"
+                                title="Set as Captain"
+                                onClick={() => setCaptainId(pid)}
+                                className={`px-1.5 py-0.5 rounded font-semibold ${
+                                  captainId === pid ? 'bg-slate-700/90 text-white' : 'text-slate-400 hover:bg-slate-600'
+                                }`}
+                              >
+                                C
+                              </button>
+                              <button
+                                type="button"
+                                title="Set as Wicketkeeper"
+                                onClick={() => setKeeperId(pid)}
+                                className={`px-1.5 py-0.5 rounded font-semibold ${
+                                  keeperId === pid ? 'bg-[#0D6E4F] text-white' : 'text-slate-400 hover:bg-slate-600'
+                                }`}
+                              >
+                                WK
+                              </button>
+                              <button
+                                type="button"
+                                title="Move up"
+                                disabled={idx === 0}
+                                onClick={() => moveOrder(idx, -1)}
+                                className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Move down"
+                                disabled={idx === xiIds.length - 1}
+                                onClick={() => moveOrder(idx, 1)}
+                                className="p-1 text-slate-400 hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Remove from XI"
+                                onClick={() => toggleXiPlayer(p)}
+                                className="p-1 text-slate-400 hover:text-red-600"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Impact Player Contenders Selection (up to 5 bench players) */}
+                  <div className="pt-3 space-y-2 border-t border-cyan-500/20">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-300">
+                        Impact Player Contenders ({impactPoolIds.length}/5)
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        Pick up to 5 bench substitutes for live match swap
+                      </span>
+                    </div>
+                    {benchPlayers.length === 0 ? (
+                      <p className="text-[11px] text-slate-400">Add players to your XI to nominate bench contenders.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {benchPlayers.map((bp) => {
+                          const picked = impactPoolIds.includes(bp.id);
+                          const maxed = !picked && impactPoolIds.length >= 5;
+                          return (
+                            <button
+                              key={bp.id}
+                              type="button"
+                              disabled={maxed}
+                              onClick={() => toggleImpactContender(bp.id)}
+                              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                                picked
+                                  ? 'bg-[#0D6E4F]/10 border-[#0D6E4F] text-emerald-400 font-semibold'
+                                  : 'bg-[#142038] border-cyan-500/20 text-slate-300 hover:bg-slate-800/80'
+                              }`}
+                            >
+                              {bp.name} · <span className="font-mono">{bp.overallRating}</span>
+                              {bp.isOverseas ? ' · OS' : ''}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Squad Pool / Opponent Squad Preview */}
+                <div className="lg:col-span-6 space-y-3">
+                  {showOpponentSquad ? (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-semibold text-slate-300">
+                          Opponent Squad: {opponentTeam?.franchise.name ?? 'Opponent'} ({opponentSquad.length})
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setShowOpponentSquad(false)}
+                          className="text-xs font-medium text-emerald-400 hover:underline"
+                        >
+                          Back to My Squad
+                        </button>
+                      </div>
+                      <div className="max-h-[460px] overflow-y-auto divide-y divide-cyan-500/15 border border-cyan-500/20 rounded-lg">
+                        {[...opponentSquad]
+                          .sort((a, b) => b.overallRating - a.overallRating)
+                          .map((p) => (
+                            <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                              <div className="min-w-0">
+                                <span className="font-medium text-slate-100">{p.name}</span>
+                                <span className="text-slate-400 ml-2">
+                                  {formatRole(p.role)} · {p.isOverseas ? `OS (${p.country})` : 'IND'}
+                                </span>
+                              </div>
+                              <span className="font-mono text-slate-400 tabular-nums shrink-0">
+                                B{p.battingRating} · W{p.bowlingRating} · <strong className="text-slate-100">{p.overallRating}</strong>
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-300">
+                          Squad Pool ({filteredMySquad.length}/{mySquad.length})
+                        </h3>
+                        <div className="flex items-center gap-1 text-[11px]">
+                          {(['all', 'domestic', 'overseas'] as const).map((origin) => (
+                            <button
+                              key={origin}
+                              type="button"
+                              onClick={() => setXiOriginFilter(origin)}
+                              className={`px-2 py-1 rounded-md font-medium capitalize ${
+                                xiOriginFilter === origin
+                                  ? 'bg-slate-700/90 text-white'
+                                  : 'bg-slate-800/80 text-slate-400 hover:bg-slate-700'
+                              }`}
+                            >
+                              {origin}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="relative flex-1">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={xiSearch}
+                            onChange={(e) => setXiSearch(e.target.value)}
+                            placeholder="Search player or country..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 focus:border-cyan-400"
+                          />
+                        </div>
+                        <select
+                          value={xiRoleFilter}
+                          onChange={(e) => setXiRoleFilter(e.target.value as 'all' | Player['role'])}
+                          className="text-xs border border-slate-700 rounded-lg px-2.5 py-1.5 bg-[#142038] text-slate-200"
+                        >
+                          <option value="all">All Roles</option>
+                          <option value="batter">Batters</option>
+                          <option value="all_rounder">All-rounders</option>
+                          <option value="wicketkeeper">Wicketkeepers</option>
+                          <option value="bowler">Bowlers</option>
+                        </select>
+                      </div>
+
+                      <div className="max-h-[420px] overflow-y-auto divide-y divide-cyan-500/15 border border-cyan-500/20 rounded-lg">
+                        {filteredMySquad.length === 0 ? (
+                          <div className="p-6 text-center text-xs text-slate-400">
+                            No squad players match your current filter.
+                          </div>
+                        ) : (
+                          filteredMySquad.map((p) => {
+                            const selected = xiIds.includes(p.id);
+                            const blockedByXiSize = !selected && xiIds.length >= 11;
+                            const blockedByOs = !selected && p.isOverseas && selectedOverseas >= 4;
+                            const disabled = blockedByXiSize || blockedByOs;
+                            return (
+                              <div
+                                key={p.id}
+                                onClick={() => {
+                                  if (!disabled) toggleXiPlayer(p);
+                                }}
+                                className={`px-3 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                                  selected
+                                    ? 'bg-[#0D6E4F]/6 cursor-pointer'
+                                    : disabled
+                                      ? 'opacity-50 cursor-not-allowed'
+                                      : 'hover:bg-slate-800/80 cursor-pointer'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-semibold text-slate-100 truncate">{p.name}</span>
+                                    {p.isOverseas && (
+                                      <span className="text-[10px] font-semibold text-amber-400">OS</span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-slate-400">
+                                    {formatRole(p.role)} · {p.country}
+                                    {blockedByOs && ' · OS limit (4)'}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                    B{p.battingRating} · W{p.bowlingRating} · <strong className="text-slate-100">{p.overallRating}</strong>
+                                  </span>
+                                  <span
+                                    className={`text-[11px] font-semibold w-10 text-right ${
+                                      selected ? 'text-emerald-400' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {selected ? 'In XI' : '+ Add'}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TOSS DECISION */}
+      {match.status === 'toss' && (
+        <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-8 text-center space-y-4">
+          <h2 className="text-2xl font-bold text-slate-100">
+            {tossWinner?.franchise.name} won the toss!
+          </h2>
+          {myTeamId === match.tossWinnerTeamId ? (
+            <>
+              <p className="text-sm text-slate-400">Choose whether to bat or bowl first on this {match.pitchType} pitch.</p>
+              <div className="flex items-center justify-center gap-4">
+                <button
+                  disabled={busy}
+                  onClick={() => act(`/api/matches/${matchId}/toss-decision`, { decision: 'bat' })}
+                  className="px-6 py-2.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg"
+                >
+                  Bat First
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() => act(`/api/matches/${matchId}/toss-decision`, { decision: 'bowl' })}
+                  className="px-6 py-2.5 bg-slate-700/90 hover:bg-slate-600 text-white text-sm font-semibold rounded-lg"
+                >
+                  Bowl First
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-slate-400">Waiting for {tossWinner?.franchise.shortName} to choose bat or bowl.</p>
+          )}
+        </div>
+      )}
+
+      {/* LIVE MATCH & SCORECARDS */}
+      {(match.status === 'in_progress' || match.status === 'completed') && (
+        <div className="space-y-5">
+          {/* Post-Match Player of the Match Banner */}
+          {match.status === 'completed' && data.playerOfMatch && (
+            <div className="bg-[#111C33] text-white rounded-xl p-5 flex flex-wrap items-center justify-between gap-4 border border-amber-400/40">
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-lg bg-amber-400/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  <Award className="w-6 h-6 text-amber-300" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">Player of the Match</p>
+                  <p className="text-lg font-bold leading-tight mt-0.5">{data.playerOfMatch.player.name}</p>
+                  <p className="text-xs text-slate-300 font-mono tabular-nums mt-0.5">
+                    {data.playerOfMatch.franchiseCode}
+                    {data.playerOfMatch.ballsFaced > 0 || data.playerOfMatch.runsScored > 0
+                      ? ` · ${data.playerOfMatch.runsScored} (${data.playerOfMatch.ballsFaced}) [${data.playerOfMatch.fours}×4, ${data.playerOfMatch.sixes}×6]`
+                      : ''}
+                    {data.playerOfMatch.ballsBowled > 0
+                      ? ` · ${formatOvers(data.playerOfMatch.ballsBowled)}-${data.playerOfMatch.runsConceded}-${data.playerOfMatch.wickets}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <FranchiseBadge
+                code={data.playerOfMatch.franchiseCode}
+                primaryColor={data.playerOfMatch.franchiseColor}
+                textColor="#FFFFFF"
+                size="md"
+              />
+            </div>
+          )}
+
+          {/* Mandatory Human Decision Alert Banner */}
+          {match.status === 'in_progress' && pending && (
+            <div className="bg-amber-500/12 border border-amber-500/45 rounded-xl p-5 space-y-4">
+              <div>
+                <p className="text-sm font-bold text-amber-200">
+                  {pending.type === 'openers'
+                    ? 'START OF INNINGS — Choose Opening Batters'
+                    : pending.type === 'batter'
+                      ? 'WICKET — Next Batter Decision Required'
+                      : 'END OF OVER — Next Bowler Decision Required'}
+                </p>
+                <p className="text-xs text-amber-300 mt-0.5">{pending.reason}</p>
+              </div>
+
+              {isMyPendingDecision ? (
+                pending.type === 'openers' ? (
+                  <div className="space-y-4">
+                    <p className="text-xs text-amber-200">
+                      Select your <strong>Striker</strong> (first click) and <strong>Non-Striker</strong> (second click) from your Playing XI.
+                    </p>
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {(pending.eligiblePlayerIds ?? []).map((pid) => {
+                        const p = allPlayersMap.get(pid);
+                        if (!p) return null;
+                        const isStriker = openerStrikerId === pid;
+                        const isNonStriker = openerNonStrikerId === pid;
+                        return (
+                          <button
+                            key={pid}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              if (isStriker) setOpenerStrikerId(null);
+                              else if (isNonStriker) setOpenerNonStrikerId(null);
+                              else if (!openerStrikerId) setOpenerStrikerId(pid);
+                              else setOpenerNonStrikerId(pid);
+                            }}
+                            className={`p-3 rounded-lg border text-left transition-colors ${
+                              isStriker
+                                ? 'bg-[#0D6E4F] border-[#0D6E4F] text-white'
+                                : isNonStriker
+                                  ? 'bg-slate-700/90 border-emerald-500/60 text-white'
+                                  : 'bg-[#142038] border-amber-500/45 hover:border-[#0D6E4F] text-slate-100'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-sm font-semibold">{p.name}</p>
+                              {(isStriker || isNonStriker) && (
+                                <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-white/20">
+                                  {isStriker ? 'Striker *' : 'Non-Striker'}
+                                </span>
+                              )}
+                            </div>
+                            <p
+                              className={`text-xs mt-0.5 font-mono tabular-nums ${
+                                isStriker || isNonStriker ? 'text-white/85' : 'text-slate-400'
+                              }`}
+                            >
+                              {formatRole(p.role)} · BAT {p.battingRating}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={busy || !openerStrikerId || !openerNonStrikerId || openerStrikerId === openerNonStrikerId}
+                        onClick={async () => {
+                          if (!openerStrikerId || !openerNonStrikerId) return;
+                          const res = await act(`/api/matches/${matchId}/openers`, {
+                            strikerId: openerStrikerId,
+                            nonStrikerId: openerNonStrikerId,
+                          });
+                          if (res) {
+                            setOpenerStrikerId(null);
+                            setOpenerNonStrikerId(null);
+                          }
+                        }}
+                        className="px-5 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg disabled:opacity-40"
+                      >
+                        Confirm Openers
+                      </button>
+                      {(openerStrikerId || openerNonStrikerId) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenerStrikerId(null);
+                            setOpenerNonStrikerId(null);
+                          }}
+                          className="px-3 py-2 text-xs text-amber-200 hover:underline"
+                        >
+                          Reset Selection
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {pending.type === 'bowler' && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                        <span>
+                          {live?.lastBowlerId
+                            ? `Previous over bowled by ${allPlayersMap.get(live.lastBowlerId)?.name ?? 'last bowler'} (cannot bowl back-to-back overs).`
+                            : 'Choose your opening bowler.'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => act(`/api/matches/${matchId}/auto-pick-bowler`)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold disabled:opacity-40 transition-colors"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                          Let AI Pick Bowler
+                        </button>
+                      </div>
+                    )}
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {(() => {
+                        const ids = [...(pending.eligiblePlayerIds ?? [])];
+                        if (pending.type === 'bowler') {
+                          ids.sort((a, b) => (allPlayersMap.get(b)?.bowlingRating ?? 0) - (allPlayersMap.get(a)?.bowlingRating ?? 0));
+                        }
+                        return ids.map((pid) => {
+                          const p = allPlayersMap.get(pid);
+                          if (!p) return null;
+                          const bw = live?.bowlingStats[String(pid)];
+                          const maxOv = Math.max(1, Math.ceil((live!.inningsNumber >= 3 ? 1 : match.oversLimit) / 5));
+                          const oversLeft = Math.max(0, maxOv - Math.floor((bw?.balls ?? 0) / 6));
+                          return (
+                            <button
+                              key={pid}
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                act(
+                                  pending.type === 'batter'
+                                    ? `/api/matches/${matchId}/next-batter`
+                                    : `/api/matches/${matchId}/next-bowler`,
+                                  { playerId: pid },
+                                )
+                              }
+                              className="p-3 bg-[#142038] border border-amber-500/45 hover:border-[#0D6E4F] hover:bg-emerald-500/15 rounded-lg text-left transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-sm font-semibold text-slate-100 truncate">{p.name}</p>
+                                <span className="text-[11px] font-mono font-semibold text-slate-400 tabular-nums shrink-0">
+                                  {pending.type === 'batter' ? `BAT ${p.battingRating}` : `BOWL ${p.bowlingRating}`}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+                                {formatRole(p.role)} ·{' '}
+                                {pending.type === 'batter'
+                                  ? `OVR ${p.overallRating}`
+                                  : `${formatOvers(bw?.balls ?? 0)}-${bw?.runs ?? 0}-${bw?.wickets ?? 0} · Left ${oversLeft} ov`}
+                              </p>
+                            </button>
+                          );
+                        });
+                      })()}
+                    </div>
+                  </div>
+                )
+              ) : (
+                <p className="text-xs font-medium text-amber-300">
+                  Match is paused waiting for the opposing franchise owner to make their selection.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Skip Request Banner (Dual Approval!) */}
+          {match.status === 'in_progress' && skipReq && (
+            <div className="bg-sky-500/12 border border-sky-500/45 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-sky-200 font-medium">
+                {isIncomingSkipReq
+                  ? `Opponent requested to Skip ${skipReq.mode === 'over' ? 'Over' : 'Innings'}. Both owners must agree.`
+                  : `Skip ${skipReq.mode === 'over' ? 'Over' : 'Innings'} request sent — waiting for opponent approval.`}
+              </p>
+              {isIncomingSkipReq && (
+                <div className="flex items-center gap-2">
+                  <button
+                    disabled={busy}
+                    onClick={() => handleSkipRespond(true)}
+                    className="px-4 py-1.5 bg-[#0D6E4F] text-white text-xs font-semibold rounded-lg disabled:opacity-40"
+                  >
+                    {skippingMode ? 'Skipping...' : 'Approve Skip'}
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => handleSkipRespond(false)}
+                    className="px-4 py-1.5 border border-slate-700 bg-[#142038] text-slate-300 text-xs font-semibold rounded-lg disabled:opacity-40"
+                  >
+                    Decline
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Action Controls Bar */}
+          {match.status === 'in_progress' && (myTeamId || canQuickSim) && (() => {
+            const myAutoSim = Boolean(myTeamId && live?.autoSimTeams?.[String(myTeamId)]);
+            return (
+              <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {myTeamId && (
+                    <>
+                      <button
+                        disabled={busy || Boolean(pending)}
+                        onClick={() => act(`/api/matches/${matchId}/bowl`)}
+                        className="px-5 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      >
+                        Bowl Next Ball
+                      </button>
+                      <button
+                        disabled={busy || Boolean(skipReq)}
+                        onClick={() => handleSkipAction('over')}
+                        className="px-4 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      >
+                        {skippingMode === 'over' ? 'Skipping Over...' : 'Skip Over'}
+                      </button>
+                      <button
+                        disabled={busy || Boolean(skipReq)}
+                        onClick={() => handleSkipAction('innings')}
+                        className="px-4 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      >
+                        {skippingMode === 'innings' ? 'Skipping Innings...' : 'Skip Innings'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => act(`/api/matches/${matchId}/auto-sim`, { enabled: !myAutoSim })}
+                        className={`px-3.5 py-2 border text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap ${
+                          myAutoSim
+                            ? 'bg-amber-500/12 border-amber-500/45 text-amber-200 hover:bg-amber-500/20'
+                            : 'bg-[#142038] border-slate-700 text-slate-300 hover:bg-slate-800/80'
+                        }`}
+                      >
+                        {myAutoSim ? 'Auto-Sim My Decisions: ON' : 'Auto-Sim My Decisions'}
+                      </button>
+                    </>
+                  )}
+                  {canQuickSim && (
+                    <button
+                      disabled={busy}
+                      onClick={handleQuickSim}
+                      className="px-4 py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {busy ? 'Simulating...' : 'Quick Sim AI'}
+                    </button>
+                  )}
+                </div>
+                {myAutoSim && (
+                  <span className="text-[11px] font-medium text-amber-300">
+                    AI handles your openers, batters, bowlers &amp; field placement.
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Always-visible urgent action banner if viewing Scorecard/Commentary during your turn */}
+          {match.status === 'in_progress' && pending && myTeamId === pending.teamId && subTab !== 'live' && (
+            <div className="rounded-xl bg-amber-500/15 border-2 border-amber-400/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs sm:text-sm font-bold text-amber-200">
+                Your Turn: {pending.type === 'bowler' ? 'Select your next bowler' : pending.type === 'batter' ? 'Send in your next batter' : 'Pick your opening pair'}!
+              </p>
+              <button
+                type="button"
+                onClick={() => setSubTab('live')}
+                className="px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold whitespace-nowrap"
+              >
+                {pending.type === 'bowler' ? 'Pick Bowler Now' : 'Make Decision'}
+              </button>
+            </div>
+          )}
+
+          {/* Sub Tabs */}
+          <div className="flex items-center gap-2 border-b border-cyan-500/20 pb-2">
+            {(['live', 'scorecard', 'commentary'] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => setSubTab(t)}
+                className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg capitalize ${
+                  subTab === t ? 'bg-cyan-500/25 border border-cyan-400/45 text-cyan-100' : 'text-slate-400 hover:bg-slate-700/60 border border-transparent'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+
+          {/* LIVE CREASE VIEW */}
+          {subTab === 'live' && live && (() => {
+            const myAutoSim = Boolean(myTeamId && live.autoSimTeams?.[String(myTeamId)]);
+            const myLineup = myTeamId ? lineups.find((l) => l.teamId === myTeamId) : null;
+            const myContenderIds =
+              myLineup?.impactPoolIds && myLineup.impactPoolIds.length > 0
+                ? myLineup.impactPoolIds
+                : myLineup?.impactPlayerId
+                  ? [myLineup.impactPlayerId]
+                  : [];
+            const alreadyUsedImpact = Boolean(myTeamId && live.impactUsedByTeam && live.impactUsedByTeam[String(myTeamId)] !== undefined);
+            const canUseImpact =
+              match.status === 'in_progress' &&
+              Boolean(data.impactPlayerEnabled) &&
+              Boolean(myTeamId) &&
+              !alreadyUsedImpact &&
+              myContenderIds.length > 0 &&
+              Boolean(myLineup);
+            const subOutOptions = (myLineup?.playingXiIds ?? [])
+              .filter((pid) => !live.dismissedIds.includes(pid))
+              .map((pid) => allPlayersMap.get(pid))
+              .filter((p): p is Player => Boolean(p));
+            const subInOptions = myContenderIds
+              .map((pid) => allPlayersMap.get(pid))
+              .filter((p): p is Player => Boolean(p));
+
+            return (
+              <div className="space-y-6">
+                <div className="grid lg:grid-cols-2 gap-6">
+                  <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3 border-b border-cyan-500/20 text-sm font-bold text-slate-100">
+                      At the Crease ({battingTeam?.franchise.shortName})
+                    </div>
+                    <table className="w-full text-sm">
+                      <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                        <tr>
+                          <th className="py-2 px-4">Batter</th>
+                          <th className="py-2 px-2 text-right">R</th>
+                          <th className="py-2 px-2 text-right">B</th>
+                          <th className="py-2 px-2 text-right">4s</th>
+                          <th className="py-2 px-2 text-right">6s</th>
+                          <th className="py-2 px-4 text-right">SR</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-cyan-500/15">
+                        {[live.strikerId, live.nonStrikerId].filter((x): x is number => x !== null).map((pid, idx) => {
+                          const st = live.battingStats[String(pid)];
+                          const p = allPlayersMap.get(pid);
+                          const sr = st && st.balls > 0 ? ((st.runs / st.balls) * 100).toFixed(1) : '0.0';
+                          return (
+                            <tr key={pid}>
+                              <td className="py-2.5 px-4 font-semibold text-slate-100">
+                                {p?.name ?? `#${pid}`}{idx === 0 ? ' *' : ''}
+                              </td>
+                              <td className="py-2.5 px-2 text-right font-mono font-bold tabular-nums">{st?.runs ?? 0}</td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums">{st?.balls ?? 0}</td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums">{st?.fours ?? 0}</td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums">{st?.sixes ?? 0}</td>
+                              <td className="py-2.5 px-4 text-right font-mono tabular-nums">{sr}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3 border-b border-cyan-500/20 text-sm font-bold text-slate-100">
+                      Current Bowler ({bowlingTeam?.franchise.shortName})
+                    </div>
+                    <table className="w-full text-sm">
+                      <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                        <tr>
+                          <th className="py-2 px-4">Bowler</th>
+                          <th className="py-2 px-2 text-right">O</th>
+                          <th className="py-2 px-2 text-right">R</th>
+                          <th className="py-2 px-2 text-right">W</th>
+                          <th className="py-2 px-4 text-right">Econ</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {live.currentBowlerId ? (() => {
+                          const bw = live.bowlingStats[String(live.currentBowlerId)];
+                          const p = allPlayersMap.get(live.currentBowlerId);
+                          const econ = bw && bw.balls > 0 ? (bw.runs / (bw.balls / 6)).toFixed(2) : '0.00';
+                          return (
+                            <tr>
+                              <td className="py-3 px-4 font-semibold text-slate-100">{p?.name ?? `#${live.currentBowlerId}`}</td>
+                              <td className="py-3 px-2 text-right font-mono tabular-nums">{formatOvers(bw?.balls ?? 0)}</td>
+                              <td className="py-3 px-2 text-right font-mono tabular-nums">{bw?.runs ?? 0}</td>
+                              <td className="py-3 px-2 text-right font-mono font-bold tabular-nums">{bw?.wickets ?? 0}</td>
+                              <td className="py-3 px-4 text-right font-mono tabular-nums">{econ}</td>
+                            </tr>
+                          );
+                        })() : (
+                          <tr><td colSpan={5} className="py-4 text-center text-xs text-slate-400">Awaiting bowler selection.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Live Impact Player Substitution Bar */}
+                {canUseImpact && (
+                  <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-bold text-slate-100">Use Impact Player Substitute</p>
+                      <p className="text-[11px] text-slate-400">Swap one active XI player with one of your nominated bench contenders.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={impactOutId}
+                        onChange={(e) => setImpactOutId(Number(e.target.value))}
+                        className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#142038]"
+                      >
+                        <option value={0}>Player Out...</option>
+                        {subOutOptions.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({formatRole(p.role)})
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={impactInId}
+                        onChange={(e) => setImpactInId(Number(e.target.value))}
+                        className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#142038]"
+                      >
+                        <option value={0}>Impact Sub In...</option>
+                        {subInOptions.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} ({formatRole(p.role)} · {p.overallRating})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busy || !impactOutId || !impactInId}
+                        onClick={async () => {
+                          const res = await act(`/api/matches/${matchId}/impact-sub`, {
+                            playerOutId: impactOutId,
+                            playerInId: impactInId,
+                          });
+                          if (res) {
+                            setImpactOutId(0);
+                            setImpactInId(0);
+                            setStatusNotice('Impact Player substitution applied.');
+                          }
+                        }}
+                        className="px-3.5 py-1.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      >
+                        Apply Sub
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Interactive Field Placement Visualizer */}
+                <FieldVisualizer
+                  placement={live.fieldPlacement}
+                  fieldSetting={live.fieldSetting}
+                  currentOver={Math.floor(live.legalBalls / 6)}
+                  oversLimit={match.oversLimit}
+                  isSuperOver={live.inningsNumber >= 3}
+                  canEdit={Boolean(match.status === 'in_progress' && myTeamId && myTeamId === live.bowlingTeamId && !myAutoSim)}
+                  busy={busy}
+                  onSavePreset={(preset: FieldPreset) => act(`/api/matches/${matchId}/field`, { fieldSetting: preset })}
+                  onSavePlacement={(placement: FieldPlacement) => act(`/api/matches/${matchId}/field`, { fieldPlacement: placement })}
+                />
+              </div>
+            );
+          })()}
+
+          {/* FULL SCORECARD */}
+          {subTab === 'scorecard' && (
+            <div className="space-y-6">
+              {[homeTeam, awayTeam].filter((t): t is TeamWithFranchise => Boolean(t)).map((tw) => {
+                const batRows = stats.filter((s) => s.stat.teamId === tw.team.id && (s.stat.ballsFaced > 0 || s.stat.runsScored > 0 || s.stat.isOut));
+                const bowlRows = stats.filter((s) => s.stat.teamId === tw.team.id && s.stat.ballsBowled > 0);
+                return (
+                  <div key={tw.team.id} className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-cyan-500/20 font-bold text-slate-100 text-sm">
+                      {tw.franchise.name} — Scorecard
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                          <tr>
+                            <th className="py-2 px-4">Batter</th>
+                            <th className="py-2 px-3">Status</th>
+                            <th className="py-2 px-2 text-right">R</th>
+                            <th className="py-2 px-2 text-right">B</th>
+                            <th className="py-2 px-2 text-right">4s</th>
+                            <th className="py-2 px-4 text-right">6s</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-cyan-500/15">
+                          {batRows.length === 0 ? (
+                            <tr><td colSpan={6} className="py-4 text-center text-xs text-slate-400">Innings scorecard saves automatically at innings completion.</td></tr>
+                          ) : (
+                            batRows.map((r) => (
+                              <tr key={r.player.id}>
+                                <td className="py-2 px-4 font-medium text-slate-100">{r.player.name}</td>
+                                <td className="py-2 px-3 text-xs text-slate-400">{r.stat.dismissalText}</td>
+                                <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums">{r.stat.runsScored}</td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums">{r.stat.ballsFaced}</td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums">{r.stat.fours}</td>
+                                <td className="py-2 px-4 text-right font-mono tabular-nums">{r.stat.sixes}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                    {bowlRows.length > 0 && (
+                      <div className="border-t border-cyan-500/20 overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                            <tr>
+                              <th className="py-2 px-4">Bowler</th>
+                              <th className="py-2 px-2 text-right">O</th>
+                              <th className="py-2 px-2 text-right">M</th>
+                              <th className="py-2 px-2 text-right">R</th>
+                              <th className="py-2 px-2 text-right">W</th>
+                              <th className="py-2 px-4 text-right">Econ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-cyan-500/15">
+                            {bowlRows.map((r) => (
+                              <tr key={r.player.id}>
+                                <td className="py-2 px-4 font-medium text-slate-100">{r.player.name}</td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums">{formatOvers(r.stat.ballsBowled)}</td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums">{r.stat.maidens}</td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums">{r.stat.runsConceded}</td>
+                                <td className="py-2 px-2 text-right font-mono font-semibold tabular-nums">{r.stat.wickets}</td>
+                                <td className="py-2 px-4 text-right font-mono tabular-nums">
+                                  {(r.stat.runsConceded / (r.stat.ballsBowled / 6)).toFixed(2)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* COMMENTARY LOG */}
+          {subTab === 'commentary' && (
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl divide-y divide-cyan-500/15">
+              {deliveries.length === 0 ? (
+                <p className="p-6 text-xs text-slate-400 text-center">No deliveries bowled yet.</p>
+              ) : (
+                deliveries.map((d) => (
+                  <div key={d.id} className="px-4 py-3 flex items-start gap-4 text-sm">
+                    <span className="font-mono text-xs text-slate-400 w-10 shrink-0 pt-0.5 tabular-nums">
+                      {d.overNumber}.{d.ballInOver}
+                    </span>
+                    <div className="flex-1 min-w-0">
+                      <p className={d.isWicket ? 'font-semibold text-red-400' : 'text-slate-200'}>{d.commentary}</p>
+                      <p className="text-xs text-slate-400 font-mono mt-0.5">{d.scoreAfter}</p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CHAT SESSIONS: Private Match Chat & League Chat */}
+      {dbUser && (
+        <section className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-3 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {canAccessPrivateChat && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatTab('private');
+                    setChatError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                    chatTab === 'private' ? 'bg-slate-700/90 text-white' : 'text-slate-400 hover:bg-slate-600'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  Private Match Chat
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setChatTab('league');
+                  setChatError(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                  chatTab === 'league' ? 'bg-slate-700/90 text-white' : 'text-slate-400 hover:bg-slate-600'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                League Chat
+              </button>
+            </div>
+            <span className="text-[11px] text-slate-400">
+              {chatTab === 'private'
+                ? 'Private · Participating owners & host only'
+                : `${tournamentName} · All league participants`}
+            </span>
+          </div>
+
+          <div className="p-4 space-y-2.5 min-h-[180px] max-h-[300px] overflow-y-auto">
+            {(chatTab === 'private' ? privateMsgs : leagueMsgs).length === 0 ? (
+              <p className="text-xs text-slate-400 text-center py-8">
+                {chatTab === 'private'
+                  ? 'Private match channel ready. Only the match owners and host can see messages here.'
+                  : 'No league messages yet. Say hello to the league!'}
+              </p>
+            ) : (
+              (chatTab === 'private' ? privateMsgs : leagueMsgs).map((m) => {
+                const isMe = dbUser.id === m.userId;
+                const timeLabel = m.createdAt
+                  ? new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                  : '';
+                return (
+                  <div key={m.id} className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400 mb-0.5">
+                      <span className="font-semibold text-slate-200">{m.displayName}</span>
+                      {timeLabel && <span>{timeLabel}</span>}
+                    </div>
+                    <div
+                      className={`px-3 py-1.5 rounded-lg text-sm max-w-[85%] ${
+                        isMe ? 'bg-[#0D6E4F] text-white' : 'bg-slate-800/80 text-slate-100'
+                      }`}
+                    >
+                      {m.body}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {chatError && (
+            <div className="px-4 py-1.5 text-xs text-red-400 bg-red-500/12 border-t border-red-500/30">{chatError}</div>
+          )}
+
+          {(chatTab === 'private' ? canAccessPrivateChat : canPostLeague) && (
+            <form onSubmit={handleSendChat} className="p-3 border-t border-cyan-500/20 flex items-center gap-2">
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={
+                  chatTab === 'private'
+                    ? 'Send a private message in this match...'
+                    : 'Write a message to the league...'
+                }
+                className="flex-1 px-3 py-2 text-sm border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35"
+              />
+              <button
+                type="submit"
+                className="p-2.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white rounded-lg"
+                aria-label="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

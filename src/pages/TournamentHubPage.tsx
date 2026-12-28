@@ -1,0 +1,1047 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Check, Copy, MessageCircle, Send, Trophy } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { apiJson } from '../lib/firebase.ts';
+import { formatNrr, formatStage } from '../lib/format.ts';
+import { useSocketRoom } from '../hooks/useSocketRoom.ts';
+import { FranchiseBadge } from '../components/FranchiseBadge.tsx';
+import { RetentionPanel } from '../components/RetentionPanel.tsx';
+import { AuctionPanel } from '../components/AuctionPanel.tsx';
+import { SquadsPanel } from '../components/SquadsPanel.tsx';
+import { TradesPanel } from '../components/TradesPanel.tsx';
+import type {
+  AuctionSnapshot,
+  ChampionshipAwards,
+  MatchRow,
+  SquadPlayerEntry,
+  TeamWithFranchise,
+  Tournament,
+  TournamentTeam,
+} from '../types/app.ts';
+
+interface TournamentDetail {
+  tournament: Tournament;
+  standings: TeamWithFranchise[];
+  teams: TeamWithFranchise[];
+  squads: SquadPlayerEntry[];
+  matches: MatchRow[];
+  auction: AuctionSnapshot | null;
+  messages: Array<{ id: number; body: string; createdAt: string; userId: number; displayName: string }>;
+  humanCount: number;
+  aiCount: number;
+  availableHumanSlots: number;
+  onlineUserIds: number[];
+  myTeam: TournamentTeam | null;
+  isCreator: boolean;
+}
+
+type HubTab = 'overview' | 'retention' | 'auction' | 'standings' | 'matches' | 'squads' | 'trades' | 'stats' | 'chat';
+
+export function TournamentHubPage({
+  tournamentId,
+  inviteCodeFromUrl,
+  initialTab,
+  onNavigate,
+}: {
+  tournamentId: number;
+  inviteCodeFromUrl?: string;
+  initialTab?: string;
+  onNavigate: (path: string) => void;
+}) {
+  const { dbUser, openAuthModal } = useAuth();
+  const [data, setData] = useState<TournamentDetail | null>(null);
+  const validInitialTab: HubTab =
+    initialTab && ['overview', 'retention', 'auction', 'standings', 'matches', 'squads', 'trades', 'stats', 'chat'].includes(initialTab)
+      ? (initialTab as HubTab)
+      : 'overview';
+  const [tab, setTab] = useState<HubTab>(validInitialTab);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [chatInput, setChatInput] = useState('');
+  const [unlockCode, setUnlockCode] = useState(inviteCodeFromUrl ?? '');
+  const [activeCode, setActiveCode] = useState(inviteCodeFromUrl ?? '');
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [stats, setStats] = useState<{
+    batting: Array<{ playerId: number; playerName: string; franchiseCode: string; matches: number; runs: number; ballsFaced: number; strikeRate: number; fours: number; sixes: number }>;
+    bowling: Array<{ playerId: number; playerName: string; franchiseCode: string; matches: number; wickets: number; ballsBowled: number; runsConceded: number; economy: number }>;
+    awards?: ChampionshipAwards;
+  }>({ batting: [], bowling: [] });
+
+  useEffect(() => {
+    if (inviteCodeFromUrl) {
+      setActiveCode(inviteCodeFromUrl);
+      setUnlockCode(inviteCodeFromUrl);
+    }
+  }, [inviteCodeFromUrl]);
+
+  const load = useCallback(
+    (codeOverride?: string) => {
+      const code = (codeOverride ?? activeCode).trim().toUpperCase();
+      const qs = code ? `?code=${encodeURIComponent(code)}` : '';
+      apiJson<TournamentDetail>(`/api/tournaments/${tournamentId}${qs}`)
+        .then((res) => {
+          setData(res);
+          setError(null);
+        })
+        .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load tournament.'))
+        .finally(() => setLoading(false));
+    },
+    [tournamentId, activeCode],
+  );
+
+  useEffect(() => {
+    load();
+  }, [load, dbUser]);
+
+  useEffect(() => {
+    if (
+      initialTab &&
+      ['overview', 'retention', 'auction', 'standings', 'matches', 'squads', 'trades', 'stats', 'chat'].includes(initialTab)
+    ) {
+      setTab(initialTab as HubTab);
+    }
+  }, [initialTab]);
+
+  // Auto-select relevant tab when stage changes on first load
+  useEffect(() => {
+    if (!data || initialTab) return;
+    if (tab === 'overview') {
+      if (data.tournament.status === 'retention') setTab('retention');
+      else if (data.tournament.status === 'auction') setTab('auction');
+    }
+  }, [data?.tournament.status, initialTab]);
+
+  useEffect(() => {
+    if (tab === 'stats' || data?.tournament.status === 'completed') {
+      apiJson<typeof stats>(`/api/tournaments/${tournamentId}/stats`)
+        .then((res) => setStats(res))
+        .catch(() => {});
+    }
+  }, [tab, tournamentId, data?.tournament.status]);
+
+  useSocketRoom(`tournament:${tournamentId}`, dbUser?.id, (msg) => {
+    if (msg.type === 'tournament_deleted') {
+      onNavigate('/');
+      return;
+    }
+    if (msg.type === 'tournament_update' || msg.type === 'auction_update' || msg.type === 'presence') {
+      load();
+    } else if (msg.type === 'chat_message' && msg.payload) {
+      const incoming = msg.payload as TournamentDetail['messages'][number];
+      setData((prev) => {
+        if (!prev) return prev;
+        if (prev.messages.some((m) => m.id === incoming.id)) return prev;
+        return {
+          ...prev,
+          messages: [...prev.messages, incoming],
+        };
+      });
+    }
+  });
+
+  if (loading) {
+    return <div className="p-8 bg-[#142038] border border-cyan-500/20 rounded-xl text-sm text-slate-400">Loading tournament hub...</div>;
+  }
+
+  if (error || !data) {
+    const isPrivateErr = Boolean(error && error.toLowerCase().includes('private'));
+    return (
+      <div className="p-8 bg-[#142038] border border-cyan-500/20 rounded-xl max-w-lg mx-auto text-center space-y-4">
+        <h2 className="text-lg font-bold text-slate-100">Cannot open tournament</h2>
+        <p className="text-sm text-red-400">{error ?? 'Tournament not found.'}</p>
+        {isPrivateErr && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              let extracted = unlockCode.trim();
+              if (extracted.includes('code=')) {
+                const match = extracted.match(/[?&]code=([^&#]+)/i);
+                if (match?.[1]) extracted = decodeURIComponent(match[1]);
+              }
+              const clean = extracted.trim().toUpperCase();
+              if (!clean) return;
+              setActiveCode(clean);
+              setLoading(true);
+              load(clean);
+            }}
+            className="flex flex-col sm:flex-row gap-2 pt-2"
+          >
+            <input
+              type="text"
+              value={unlockCode}
+              onChange={(e) => setUnlockCode(e.target.value)}
+              placeholder="Enter invite code (e.g. PP-ABC123)"
+              className="flex-1 px-3 py-2 text-sm border border-slate-700 rounded-lg font-mono uppercase focus:outline-none focus:ring-2 focus:ring-cyan-400/35"
+            />
+            <button type="submit" className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg whitespace-nowrap">
+              Unlock
+            </button>
+          </form>
+        )}
+        <button onClick={() => onNavigate('/explore')} className="px-4 py-2 bg-slate-700/90 text-white text-sm font-semibold rounded-lg">
+          Explore Tournaments
+        </button>
+      </div>
+    );
+  }
+
+  const { tournament, standings, teams, squads, matches, auction, messages, humanCount, aiCount, availableHumanSlots, myTeam, isCreator } = data;
+  const myTeamWrapped = myTeam ? teams.find((t) => t.team.id === myTeam.id) ?? null : null;
+  const championTeam = tournament.championTeamId ? teams.find((t) => t.team.id === tournament.championTeamId) : null;
+
+  const shareUrl = `${window.location.origin}/tournaments/${tournament.id}?code=${encodeURIComponent(tournament.inviteCode)}`;
+  const waInviteHref = `https://wa.me/?text=${encodeURIComponent(
+    `Join my IPL tournament "${tournament.name}" (Season ${tournament.season}, ${tournament.oversPerInnings} overs) on POWERPLAY!\n\nInvite Code: ${tournament.inviteCode}\nJoin here: ${shareUrl}`,
+  )}`;
+
+  const copyInvite = () => {
+    navigator.clipboard?.writeText(shareUrl).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleJoin = async (franchiseId: number) => {
+    if (!dbUser) {
+      openAuthModal();
+      return;
+    }
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      await apiJson(`/api/tournaments/${tournament.id}/join`, {
+        method: 'POST',
+        body: JSON.stringify({ franchiseId, inviteCode: activeCode || inviteCodeFromUrl || tournament.inviteCode }),
+      });
+      setActionMsg('Franchise claimed successfully.');
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to join.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloseRegistration = async () => {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      await apiJson(`/api/tournaments/${tournament.id}/close-registration`, { method: 'POST' });
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Failed to close registration.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmAllocation = async () => {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await apiJson<{ status: string }>(`/api/tournaments/${tournament.id}/confirm-allocation`, {
+        method: 'POST',
+      });
+      if (res.status === 'retention') setTab('retention');
+      else if (res.status === 'auction') setTab('auction');
+      else setTab('matches');
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Failed to confirm allocation.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInviteEmail = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!inviteEmail.trim()) return;
+    try {
+      await apiJson(`/api/tournaments/${tournament.id}/invite`, {
+        method: 'POST',
+        body: JSON.stringify({ email: inviteEmail.trim() }),
+      });
+      setInviteEmail('');
+      setActionMsg('Invitation sent.');
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Invite failed.');
+    }
+  };
+
+  const handleSendChat = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    try {
+      await apiJson(`/api/tournaments/${tournament.id}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ body: chatInput.trim() }),
+      });
+      setChatInput('');
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to send message.');
+    }
+  };
+
+  const toggleAiTakeover = async () => {
+    if (!myTeam) return;
+    await apiJson(`/api/tournaments/${tournament.id}/ai-takeover`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled: !myTeam.aiTakeoverActive }),
+    });
+    load();
+  };
+
+  const simAiMatch = async (matchId: number) => {
+    setBusy(true);
+    try {
+      await apiJson(`/api/matches/${matchId}/sim-ai`, { method: 'POST' });
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to simulate match.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequestDelete = async () => {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await apiJson<{ deleted: boolean; pending?: boolean }>(`/api/tournaments/${tournament.id}/delete-request`, {
+        method: 'POST',
+      });
+      setConfirmDeleteOpen(false);
+      if (res.deleted) {
+        onNavigate('/');
+        return;
+      }
+      setActionMsg('Deletion request sent. Waiting for all participating franchise owners to approve.');
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to request tournament deletion.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRespondDelete = async (approve: boolean) => {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await apiJson<{ deleted: boolean; declined?: boolean }>(`/api/tournaments/${tournament.id}/delete-respond`, {
+        method: 'POST',
+        body: JSON.stringify({ approve }),
+      });
+      if (res.deleted) {
+        onNavigate('/');
+        return;
+      }
+      setActionMsg(approve ? 'Your deletion approval has been recorded.' : 'Deletion request declined and cleared.');
+      load();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to submit your vote.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const teamMap = new Map(teams.map((t) => [t.team.id, t]));
+
+  const tabs: Array<{ id: HubTab; label: string }> = [
+    { id: 'overview', label: 'Overview' },
+    ...(tournament.status === 'retention' ? [{ id: 'retention' as HubTab, label: 'Retention' }] : []),
+    ...(tournament.status === 'auction' ? [{ id: 'auction' as HubTab, label: 'Mega Auction' }] : []),
+    { id: 'standings', label: 'Points Table' },
+    { id: 'matches', label: `Matches (${matches.length})` },
+    { id: 'squads', label: 'Squads' },
+    ...(['league', 'playoffs', 'completed'].includes(tournament.status)
+      ? [{ id: 'trades' as HubTab, label: 'Trades' }]
+      : []),
+    { id: 'stats', label: 'Stats' },
+    { id: 'chat', label: 'Chat' },
+  ];
+
+  return (
+    <div className="space-y-6">
+      {/* Tournament Header */}
+      <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              <span className="font-semibold text-emerald-400">{formatStage(tournament.status)}</span>
+              <span aria-hidden="true">·</span>
+              <span>Season {tournament.season}</span>
+              <span aria-hidden="true">·</span>
+              <span>{tournament.visibility === 'private' ? 'Private' : 'Public'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{tournament.oversPerInnings} overs</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{humanCount}/10 Human · {aiCount} AI</span>
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-bold text-slate-100 mt-1">{tournament.name}</h1>
+            {tournament.description && <p className="text-sm text-slate-400 mt-1">{tournament.description}</p>}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              onClick={copyInvite}
+              className="inline-flex items-center gap-2 px-3.5 py-2 border border-slate-700 hover:bg-slate-800/80 rounded-lg text-xs font-semibold text-slate-200 whitespace-nowrap"
+            >
+              {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? 'Link Copied' : `Invite: ${tournament.inviteCode}`}
+            </button>
+            <a
+              href={waInviteHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#25D366] hover:bg-[#1ebe5b] rounded-lg text-xs font-bold text-slate-950 whitespace-nowrap transition-colors"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              WhatsApp
+            </a>
+            {myTeam && (
+              <button
+                onClick={toggleAiTakeover}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                  myTeam.aiTakeoverActive
+                    ? 'bg-amber-500/12 border-amber-500/45 text-amber-300'
+                    : 'bg-[#142038] border-slate-700 text-slate-300 hover:bg-slate-800/80'
+                }`}
+              >
+                {myTeam.aiTakeoverActive ? 'AI Managing (Resume)' : 'Enable AI Takeover'}
+              </button>
+            )}
+            {isCreator && !tournament.deleteRequest && (
+              !confirmDeleteOpen ? (
+                <button
+                  onClick={() => setConfirmDeleteOpen(true)}
+                  className="px-3.5 py-2 rounded-lg text-xs font-semibold border border-red-500/35 text-red-400 hover:bg-red-500/15 whitespace-nowrap"
+                >
+                  Delete Tournament
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    disabled={busy}
+                    onClick={handleRequestDelete}
+                    className="px-3 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white whitespace-nowrap disabled:opacity-40"
+                  >
+                    {humanCount <= 1 ? 'Confirm Delete' : 'Send Delete Vote'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteOpen(false)}
+                    className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800/80 whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )
+            )}
+          </div>
+        </div>
+
+        {/* Mutual-Consent Delete Request Banner */}
+        {tournament.deleteRequest && (() => {
+          const req = tournament.deleteRequest;
+          const requiredIds = Array.from(
+            new Set([
+              tournament.creatorId,
+              ...teams
+                .filter((tm) => !tm.team.isAi && tm.team.ownerUserId !== null)
+                .map((tm) => tm.team.ownerUserId!),
+            ]),
+          );
+          const approvedCount = requiredIds.filter((uid) => req.approvedUserIds.includes(uid)).length;
+          const isParticipant = Boolean(dbUser && requiredIds.includes(dbUser.id));
+          const hasApproved = Boolean(dbUser && req.approvedUserIds.includes(dbUser.id));
+          return (
+            <div className="p-4 rounded-lg bg-red-500/12 border border-red-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-red-300">
+                  Tournament Deletion Requested by {req.requestedByName}
+                </p>
+                <p className="text-xs text-red-400 tabular-nums">
+                  {approvedCount}/{requiredIds.length} franchise owners approved. All participating owners must accept before this tournament is deleted.
+                </p>
+              </div>
+              {isParticipant && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {!hasApproved ? (
+                    <button
+                      disabled={busy}
+                      onClick={() => handleRespondDelete(true)}
+                      className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Approve Delete
+                    </button>
+                  ) : (
+                    <span className="text-xs font-semibold text-red-400">Approved</span>
+                  )}
+                  <button
+                    disabled={busy}
+                    onClick={() => handleRespondDelete(false)}
+                    className="px-3.5 py-1.5 bg-[#142038] border border-red-500/45 hover:bg-red-500/25 text-red-300 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    Decline
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Champion Banner */}
+        {championTeam && (
+          <div className="p-5 rounded-xl bg-[#111C33] text-white space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <Trophy className="w-7 h-7 text-amber-400 shrink-0" />
+                <div>
+                  <p className="text-xs text-amber-300 uppercase tracking-wider font-semibold">Tournament Champion</p>
+                  <p className="text-xl font-bold">{championTeam.franchise.name}</p>
+                </div>
+              </div>
+              <FranchiseBadge
+                code={championTeam.franchise.code}
+                primaryColor={championTeam.franchise.primaryColor}
+                textColor={championTeam.franchise.textColor}
+                size="md"
+              />
+            </div>
+
+            {stats.awards && (
+              <div className="pt-4 border-t border-white/10 grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-white/5 border border-orange-400/30">
+                  <p className="text-orange-300 font-semibold uppercase tracking-wide text-[10px]">Orange Cap</p>
+                  <p className="font-bold text-sm mt-1 truncate">{stats.awards.orangeCap?.playerName ?? '—'}</p>
+                  <p className="text-slate-300 font-mono tabular-nums mt-0.5">
+                    {stats.awards.orangeCap
+                      ? `${stats.awards.orangeCap.franchiseCode} · ${stats.awards.orangeCap.runs} runs`
+                      : 'No data'}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-white/5 border border-purple-400/30">
+                  <p className="text-purple-300 font-semibold uppercase tracking-wide text-[10px]">Purple Cap</p>
+                  <p className="font-bold text-sm mt-1 truncate">{stats.awards.purpleCap?.playerName ?? '—'}</p>
+                  <p className="text-slate-300 font-mono tabular-nums mt-0.5">
+                    {stats.awards.purpleCap
+                      ? `${stats.awards.purpleCap.franchiseCode} · ${stats.awards.purpleCap.wickets} wkts`
+                      : 'No data'}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-white/5 border border-emerald-400/30">
+                  <p className="text-emerald-300 font-semibold uppercase tracking-wide text-[10px]">Best Strike Rate</p>
+                  <p className="font-bold text-sm mt-1 truncate">{stats.awards.bestStrikeRate?.playerName ?? '—'}</p>
+                  <p className="text-slate-300 font-mono tabular-nums mt-0.5">
+                    {stats.awards.bestStrikeRate
+                      ? `${stats.awards.bestStrikeRate.franchiseCode} · SR ${stats.awards.bestStrikeRate.strikeRate}`
+                      : 'No data'}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-white/5 border border-sky-400/30">
+                  <p className="text-sky-300 font-semibold uppercase tracking-wide text-[10px]">Best Economy</p>
+                  <p className="font-bold text-sm mt-1 truncate">{stats.awards.bestEconomy?.playerName ?? '—'}</p>
+                  <p className="text-slate-300 font-mono tabular-nums mt-0.5">
+                    {stats.awards.bestEconomy
+                      ? `${stats.awards.bestEconomy.franchiseCode} · Econ ${stats.awards.bestEconomy.economy}`
+                      : 'No data'}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Progression Action Strip for Creator */}
+        {isCreator && tournament.status === 'registration' && (
+          <div className="pt-4 border-t border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-slate-400">
+              {availableHumanSlots > 0
+                ? `Up to ${availableHumanSlots} more human friend(s) can join. Close registration whenever ready to lock remaining teams as AI.`
+                : 'All ten franchises are claimed by human owners. Close registration to begin the tournament.'}
+            </p>
+            <button
+              disabled={busy}
+              onClick={handleCloseRegistration}
+              className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg whitespace-nowrap"
+            >
+              Close Registration & Allocate AI
+            </button>
+          </div>
+        )}
+
+        {isCreator && tournament.status === 'review' && (
+          <div className="pt-4 border-t border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-slate-400">
+              Review the final ten-franchise human & AI allocation below. Confirm to begin{' '}
+              {tournament.squadMode === 'official_squads'
+                ? 'the league stage with official season squads.'
+                : tournament.retentionEnabled
+                  ? 'the retention stage before the Mega Auction.'
+                  : 'the randomized Mega Auction.'}
+            </p>
+            <button
+              disabled={busy}
+              onClick={handleConfirmAllocation}
+              className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg whitespace-nowrap"
+            >
+              Confirm Allocation & Continue
+            </button>
+          </div>
+        )}
+
+        {actionMsg && (
+          <p className="text-xs font-medium text-emerald-400 pt-2">{actionMsg}</p>
+        )}
+
+        {/* Hub Navigation Tabs */}
+        <div className="pt-2 flex items-center gap-1 overflow-x-auto border-t border-cyan-500/20">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                tab === t.id
+                  ? 'bg-slate-700/90 text-white'
+                  : 'text-slate-400 hover:bg-slate-600 hover:text-white'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* TAB: OVERVIEW (10 Franchise Allocation & Join) */}
+      {tab === 'overview' && (
+        <div className="space-y-6">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            {teams.map(({ team, franchise, owner }) => {
+              const isMine = myTeam?.id === team.id;
+              const isClaimedByHuman = !team.isAi && team.ownerUserId !== null;
+              const canClaim = !myTeam && !isClaimedByHuman && tournament.status === 'registration' && availableHumanSlots > 0;
+              return (
+                <div
+                  key={team.id}
+                  className={`bg-[#142038] border rounded-xl p-4 flex flex-col justify-between gap-3 ${
+                    isMine ? 'border-[#0D6E4F] ring-1 ring-[#0D6E4F]/30' : 'border-cyan-500/20'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <FranchiseBadge
+                      code={franchise.code}
+                      primaryColor={franchise.primaryColor}
+                      textColor={franchise.textColor}
+                      size="sm"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-100 truncate">{franchise.shortName}</p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {isClaimedByHuman ? owner?.displayName ?? 'Human' : 'AI Franchise'}
+                      </p>
+                    </div>
+                  </div>
+                  {isMine ? (
+                    <span className="text-xs font-semibold text-emerald-400">Your Franchise</span>
+                  ) : canClaim ? (
+                    <button
+                      disabled={busy}
+                      onClick={() => handleJoin(franchise.id)}
+                      className="w-full py-1.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg transition-colors"
+                    >
+                      Claim Franchise
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">
+                      {isClaimedByHuman ? 'Owned' : tournament.status === 'registration' ? 'Available for AI' : 'AI Controlled'}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {isCreator && tournament.status === 'registration' && (
+            <form onSubmit={handleInviteEmail} className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex-1">
+                <p className="text-sm font-semibold text-slate-100">Invite a friend by email</p>
+                <p className="text-xs text-slate-400">They can accept from their Dashboard or open the shared invite link.</p>
+              </div>
+              <input
+                type="email"
+                required
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="friend@example.com"
+                className="px-3 py-2 text-sm border border-slate-700 rounded-lg sm:w-64"
+              />
+              <button type="submit" className="px-4 py-2 bg-slate-700/90 text-white text-xs font-semibold rounded-lg whitespace-nowrap">
+                Send Invite
+              </button>
+              <a
+                href={waInviteHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-[#25D366] hover:bg-[#1ebe5b] text-slate-950 text-xs font-bold rounded-lg whitespace-nowrap transition-colors"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                Share via WhatsApp
+              </a>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* TAB: RETENTION */}
+      {tab === 'retention' && <RetentionPanel tournamentId={tournament.id} onUpdated={load} />}
+
+      {/* TAB: AUCTION */}
+      {tab === 'auction' && (
+        <AuctionPanel
+          tournament={tournament}
+          teams={teams}
+          squads={squads}
+          myTeam={myTeamWrapped}
+          isCreator={isCreator}
+          initialSnapshot={auction}
+          onUpdated={load}
+          onViewSquad={() => setTab('squads')}
+        />
+      )}
+
+      {/* TAB: STANDINGS */}
+      {tab === 'standings' && (
+        <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-cyan-500/20 flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-100">Points Table</h2>
+            <span className="text-xs text-slate-400">Top 4 qualify for IPL Playoffs</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs font-semibold text-slate-400 text-left">
+                <tr>
+                  <th className="py-3 px-4">#</th>
+                  <th className="py-3 px-3">Franchise</th>
+                  <th className="py-3 px-3 text-right">P</th>
+                  <th className="py-3 px-3 text-right">W</th>
+                  <th className="py-3 px-3 text-right">L</th>
+                  <th className="py-3 px-3 text-right">NRR</th>
+                  <th className="py-3 px-4 text-right">Pts</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-cyan-500/15">
+                {standings.map(({ team, franchise, owner }, idx) => (
+                  <tr key={team.id} className={idx < 4 ? 'bg-emerald-500/10' : ''}>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-xs text-slate-400">{idx + 1}</td>
+                    <td className="py-2.5 px-3">
+                      <div className="flex items-center gap-2.5">
+                        <FranchiseBadge code={franchise.code} primaryColor={franchise.primaryColor} textColor={franchise.textColor} size="sm" />
+                        <div>
+                          <p className="font-semibold text-slate-100">{franchise.name}</p>
+                          <p className="text-[11px] text-slate-400">{team.isAi ? 'AI' : owner?.displayName ?? 'Human'}</p>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{team.played}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{team.won}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{team.lost}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatNrr(team.nrr)}</td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold tabular-nums text-slate-100">{team.points}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: MATCHES */}
+      {tab === 'matches' && (
+        <div className="space-y-3">
+          {tournament.status === 'league' &&
+            !tournament.tradeWindowClosedByHost &&
+            matches.length > 0 &&
+            !matches.some((m) => m.status === 'toss' || m.status === 'in_progress' || m.status === 'completed') && (
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-200">
+                <span>
+                  Pre-League Trade Window is still open — it locks automatically as soon as the first league match starts.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTab('trades')}
+                  className="px-3 py-1.5 rounded-lg bg-[#142038] border border-emerald-400/45 hover:bg-emerald-500/20 font-semibold whitespace-nowrap"
+                >
+                  Open Trades {isCreator ? '/ Manage Window' : ''}
+                </button>
+              </div>
+            )}
+          {matches.length === 0 ? (
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-8 text-center text-sm text-slate-400">
+              Fixtures will be generated automatically once squads are finalized.
+            </div>
+          ) : (
+            matches.map((m) => {
+              const home = m.homeTeamId ? teamMap.get(m.homeTeamId) : null;
+              const away = m.awayTeamId ? teamMap.get(m.awayTeamId) : null;
+              const homeIsAi = Boolean(home && (home.team.isAi || home.team.aiTakeoverActive));
+              const awayIsAi = Boolean(away && (away.team.isAi || away.team.aiTakeoverActive));
+              const isAiVsAi = Boolean(home && away && homeIsAi && awayIsAi);
+              const isHumanVsAi = Boolean(home && away && homeIsAi !== awayIsAi);
+              const isMine = Boolean(myTeam && (m.homeTeamId === myTeam.id || m.awayTeamId === myTeam.id));
+              const canQuickSim = m.status !== 'completed' && Boolean(dbUser) && ((isAiVsAi && isCreator) || (isHumanVsAi && isMine));
+
+              return (
+                <div
+                  key={m.id}
+                  className={`bg-[#142038] border rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+                    m.stage !== 'league' ? 'border-amber-500/45' : 'border-cyan-500/20'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                      <span className="font-mono font-semibold text-slate-200">Match {m.matchNumber}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={m.stage !== 'league' ? 'font-semibold text-amber-400' : ''}>{formatStage(m.stage)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate max-w-xs">{m.venue}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-base font-bold text-slate-100">
+                      <span>{home?.franchise.shortName ?? 'TBD'} {m.homeScoreText ? <span className="font-mono font-normal text-sm text-slate-400">{m.homeScoreText}</span> : ''}</span>
+                      <span className="text-xs font-normal text-slate-400">vs</span>
+                      <span>{away?.franchise.shortName ?? 'TBD'} {m.awayScoreText ? <span className="font-mono font-normal text-sm text-slate-400">{m.awayScoreText}</span> : ''}</span>
+                    </div>
+                    {m.resultSummary && <p className="text-xs font-medium text-emerald-400">{m.resultSummary}</p>}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {canQuickSim && (
+                      <button
+                        disabled={busy}
+                        onClick={() => simAiMatch(m.id)}
+                        className="px-3 py-2 border border-slate-700 hover:bg-slate-800/80 text-xs font-semibold text-slate-300 rounded-lg whitespace-nowrap"
+                      >
+                        Quick Sim AI
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onNavigate(`/matches/${m.id}`)}
+                      className={`px-4 py-2 text-xs font-semibold rounded-lg whitespace-nowrap ${
+                        m.status === 'completed'
+                          ? 'border border-slate-700 text-slate-200 hover:bg-slate-800/80'
+                          : isMine
+                            ? 'bg-[#0D6E4F] hover:bg-[#09573E] text-white'
+                            : 'bg-slate-700/90 hover:bg-slate-600 text-white'
+                      }`}
+                    >
+                      {m.status === 'completed'
+                        ? 'Scorecard'
+                        : m.status === 'in_progress'
+                          ? 'Enter Live Match'
+                          : isMine
+                            ? 'Match Lobby'
+                            : 'Open Match'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* TAB: SQUADS */}
+      {tab === 'squads' && <SquadsPanel teams={teams} squads={squads} defaultTeamId={myTeam?.id} />}
+
+      {/* TAB: TRADES */}
+      {tab === 'trades' && (
+        <TradesPanel
+          tournament={tournament}
+          teams={teams}
+          squads={squads}
+          myTeam={myTeam}
+          isHost={isCreator}
+          onUpdated={load}
+        />
+      )}
+
+      {/* TAB: STATS */}
+      {tab === 'stats' && (
+        <div className="space-y-6">
+          {stats.awards && (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-[#142038] border border-orange-500/35 rounded-xl p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-orange-300">
+                  {tournament.status === 'completed' ? 'Orange Cap Winner' : 'Orange Cap Leader'}
+                </p>
+                <p className="text-base font-bold text-slate-100 mt-1 truncate">
+                  {stats.awards.orangeCap?.playerName ?? '—'}
+                </p>
+                <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                  {stats.awards.orangeCap
+                    ? `${stats.awards.orangeCap.franchiseCode} · ${stats.awards.orangeCap.runs} runs (${stats.awards.orangeCap.matches}m)`
+                    : 'Awaiting stats'}
+                </p>
+              </div>
+              <div className="bg-[#142038] border border-purple-500/35 rounded-xl p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-purple-300">
+                  {tournament.status === 'completed' ? 'Purple Cap Winner' : 'Purple Cap Leader'}
+                </p>
+                <p className="text-base font-bold text-slate-100 mt-1 truncate">
+                  {stats.awards.purpleCap?.playerName ?? '—'}
+                </p>
+                <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                  {stats.awards.purpleCap
+                    ? `${stats.awards.purpleCap.franchiseCode} · ${stats.awards.purpleCap.wickets} wkts (${stats.awards.purpleCap.matches}m)`
+                    : 'Awaiting stats'}
+                </p>
+              </div>
+              <div className="bg-[#142038] border border-emerald-500/35 rounded-xl p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-400">
+                  Best Strike Rate
+                </p>
+                <p className="text-base font-bold text-slate-100 mt-1 truncate">
+                  {stats.awards.bestStrikeRate?.playerName ?? '—'}
+                </p>
+                <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                  {stats.awards.bestStrikeRate
+                    ? `${stats.awards.bestStrikeRate.franchiseCode} · SR ${stats.awards.bestStrikeRate.strikeRate}`
+                    : 'Awaiting stats'}
+                </p>
+              </div>
+              <div className="bg-[#142038] border border-sky-500/35 rounded-xl p-4">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-sky-300">
+                  Best Economy
+                </p>
+                <p className="text-base font-bold text-slate-100 mt-1 truncate">
+                  {stats.awards.bestEconomy?.playerName ?? '—'}
+                </p>
+                <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+                  {stats.awards.bestEconomy
+                    ? `${stats.awards.bestEconomy.franchiseCode} · Econ ${stats.awards.bestEconomy.economy}`
+                    : 'Awaiting stats'}
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-cyan-500/20 text-sm font-bold text-slate-100">Orange Cap — Most Runs</div>
+            <table className="w-full text-sm">
+              <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                <tr>
+                  <th className="py-2.5 px-4">Player</th>
+                  <th className="py-2.5 px-2 text-right">M</th>
+                  <th className="py-2.5 px-2 text-right">Runs</th>
+                  <th className="py-2.5 px-4 text-right">SR</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-cyan-500/15">
+                {stats.batting.length === 0 ? (
+                  <tr><td colSpan={4} className="py-6 text-center text-xs text-slate-400">No simulated innings yet.</td></tr>
+                ) : (
+                  stats.batting.map((b) => (
+                    <tr key={b.playerId}>
+                      <td className="py-2.5 px-4 font-medium text-slate-100">{b.playerName} <span className="text-xs font-mono text-slate-400">{b.franchiseCode}</span></td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums">{b.matches}</td>
+                      <td className="py-2.5 px-2 text-right font-mono font-semibold tabular-nums">{b.runs}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{b.strikeRate}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-cyan-500/20 text-sm font-bold text-slate-100">Purple Cap — Most Wickets</div>
+            <table className="w-full text-sm">
+              <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                <tr>
+                  <th className="py-2.5 px-4">Player</th>
+                  <th className="py-2.5 px-2 text-right">M</th>
+                  <th className="py-2.5 px-2 text-right">Wkts</th>
+                  <th className="py-2.5 px-4 text-right">Econ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-cyan-500/15">
+                {stats.bowling.length === 0 ? (
+                  <tr><td colSpan={4} className="py-6 text-center text-xs text-slate-400">No simulated innings yet.</td></tr>
+                ) : (
+                  stats.bowling.map((bw) => (
+                    <tr key={bw.playerId}>
+                      <td className="py-2.5 px-4 font-medium text-slate-100">{bw.playerName} <span className="text-xs font-mono text-slate-400">{bw.franchiseCode}</span></td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums">{bw.matches}</td>
+                      <td className="py-2.5 px-2 text-right font-mono font-semibold tabular-nums">{bw.wickets}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">{bw.economy}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: CHAT */}
+      {tab === 'chat' && (
+        <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden flex flex-col max-w-3xl">
+          <div className="px-5 py-3.5 border-b border-cyan-500/20 flex items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-100">League Chat Session</span>
+            <span className="text-[11px] text-slate-400">All tournament owners & host</span>
+          </div>
+          <div className="p-4 space-y-3 min-h-[260px] max-h-[420px] overflow-y-auto">
+            {messages.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center py-10">Start a conversation with other franchise owners in this league.</p>
+            ) : (
+              messages.map((m) => {
+                const isMe = dbUser?.id === m.userId;
+                const timeLabel = m.createdAt
+                  ? new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                  : '';
+                return (
+                  <div key={m.id} className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400 mb-0.5">
+                      <span className="font-semibold text-slate-200">{m.displayName}</span>
+                      {timeLabel && <span>{timeLabel}</span>}
+                    </div>
+                    <div
+                      className={`px-3 py-2 rounded-lg text-sm max-w-[85%] ${
+                        isMe ? 'bg-[#0D6E4F] text-white' : 'bg-slate-800/80 text-slate-100'
+                      }`}
+                    >
+                      {m.body}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+          {dbUser && (myTeam || isCreator) && (
+            <form onSubmit={handleSendChat} className="p-3 border-t border-cyan-500/20 flex items-center gap-2">
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Write a message to the league..."
+                className="flex-1 px-3 py-2 text-sm border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35"
+              />
+              <button
+                type="submit"
+                className="p-2.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white rounded-lg"
+                aria-label="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
