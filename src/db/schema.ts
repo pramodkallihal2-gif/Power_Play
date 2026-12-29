@@ -106,6 +106,8 @@ export const users = pgTable('users', {
   avatarUrl: text('avatar_url'),
   bio: text('bio').notNull().default(''),
   role: text('role').notNull().default('player'), // 'player' | 'admin'
+  totalPlaySeconds: integer('total_play_seconds').notNull().default(0),
+  lastActiveAt: timestamp('last_active_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

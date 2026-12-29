@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Gavel, Volume2, VolumeX } from 'lucide-react';
+import { Gavel, Users, Volume2, VolumeX } from 'lucide-react';
 import { apiJson } from '../lib/firebase.ts';
-import { formatCurrencyLakhs, formatRole } from '../lib/format.ts';
+import { formatCurrencyLakhs, getPlayerCapacity, type PlayerCapacityCategory } from '../lib/format.ts';
 import { getAuctionBlock } from '../lib/auction-blocks.ts';
 import { isAuctionVoiceEnabled, playNotifySound, setAuctionVoiceEnabled, speakAuction } from '../lib/notify-sound.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -38,7 +38,7 @@ export function AuctionPanel({
   const [error, setError] = useState<string | null>(null);
   const [poolTab, setPoolTab] = useState<'upcoming' | 'unsold' | 'sold'>('upcoming');
   const [poolSearch, setPoolSearch] = useState('');
-  const [poolRole, setPoolRole] = useState<'all' | 'batter' | 'bowler' | 'all_rounder' | 'wicketkeeper'>('all');
+  const [poolRole, setPoolRole] = useState<'all' | PlayerCapacityCategory>('all');
   const [poolBlock, setPoolBlock] = useState<string>('all');
   const [voiceOn, setVoiceOn] = useState<boolean>(() => (typeof window !== 'undefined' ? isAuctionVoiceEnabled() : true));
   const [hammerBanner, setHammerBanner] = useState<string | null>(null);
@@ -86,9 +86,9 @@ export function AuctionPanel({
         playNotifySound('gavel_sold');
         if (voiceOn) speakAuction(msg);
       } else {
-        setHammerBanner('UNSOLD — moving to next player.');
+        setHammerBanner('SKIPPED / UNSOLD — moving to next player.');
         playNotifySound('gavel_unsold');
-        if (voiceOn) speakAuction('Unsold. Next player coming up.');
+        if (voiceOn) speakAuction('Player skipped. Unsold. Next player coming up.');
       }
       const clearId = window.setTimeout(() => setHammerBanner(null), 5000);
       lastPlayerIdRef.current = pid;
@@ -147,7 +147,10 @@ export function AuctionPanel({
     currentPlayer,
     currentBlock,
     blockSummary = [],
+    poolScope = 'full_pool',
+    participatingFranchiseCodes = [],
     recentBids,
+    currentLotContenders = [],
     squadCounts,
     nextBidLakhs,
     totalInPool,
@@ -156,19 +159,27 @@ export function AuctionPanel({
     soldLots = [],
   } = snap;
   const activeBlockLabel = currentBlock ?? (currentPlayer ? getAuctionBlock(currentPlayer) : null);
+  const currentCapacity = currentPlayer ? getPlayerCapacity(currentPlayer) : null;
   const normalizedSearch = poolSearch.trim().toLowerCase();
-  const matchFilter = (name: string, country: string, role: string, block?: string) => {
-    if (poolRole !== 'all' && role !== poolRole) return false;
+  const matchFilter = (p: { name: string; country: string; role: string; bowlingStyle?: string | null; defaultFranchiseCode?: string | null }, block?: string) => {
+    const cap = getPlayerCapacity(p);
+    if (poolRole !== 'all' && cap.category !== poolRole) return false;
     if (poolBlock !== 'all' && block && block !== poolBlock) return false;
     if (!normalizedSearch) return true;
-    return name.toLowerCase().includes(normalizedSearch) || country.toLowerCase().includes(normalizedSearch);
+    return (
+      p.name.toLowerCase().includes(normalizedSearch) ||
+      p.country.toLowerCase().includes(normalizedSearch) ||
+      cap.label.toLowerCase().includes(normalizedSearch) ||
+      (p.defaultFranchiseCode ?? '').toLowerCase().includes(normalizedSearch)
+    );
   };
   const filteredUpcoming = upcomingPlayers
     .map((p, idx) => ({ player: p, lotNumber: state.currentIndex + 2 + idx, block: getAuctionBlock(p) }))
-    .filter(({ player, block }) => matchFilter(player.name, player.country, player.role, block));
-  const filteredUnsold = unsoldPlayers.filter((p) => matchFilter(p.name, p.country, p.role, getAuctionBlock(p)));
-  const filteredSold = soldLots.filter((s) => matchFilter(s.player.name, s.player.country, s.player.role, getAuctionBlock(s.player)));
+    .filter(({ player, block }) => matchFilter(player, block));
+  const filteredUnsold = unsoldPlayers.filter((p) => matchFilter(p, getAuctionBlock(p)));
+  const filteredSold = soldLots.filter((s) => matchFilter(s.player, getAuctionBlock(s.player)));
   const highestBidder = teams.find((t) => t.team.id === state.currentBidderTeamId);
+  const activeBidderTeamIds = new Set(currentLotContenders.filter((c) => c.bidCount > 0).map((c) => c.teamId));
   const hasPassed = myTeam ? state.passedTeamIds.includes(myTeam.team.id) : false;
   const isLeading = myTeam ? state.currentBidderTeamId === myTeam.team.id : false;
   const mySquadCount = myTeam ? (squadCounts.find((c) => c.teamId === myTeam.team.id)?.count ?? 0) : 0;
@@ -261,6 +272,17 @@ export function AuctionPanel({
             </div>
           )}
 
+          <div className="mt-4 px-4 py-2 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-xs text-emerald-100 flex flex-wrap items-center gap-2">
+            <Users className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span>
+              <strong>{poolScope === 'human_only_released' ? 'Human-Only Auction Pool:' : 'Active Auction Pool:'}</strong>{' '}
+              {poolScope === 'human_only_released'
+                ? `Released players from participating teams only (${participatingFranchiseCodes.join(', ')})`
+                : `Released players across participating teams${participatingFranchiseCodes.length > 0 ? ` (${participatingFranchiseCodes.join(', ')})` : ''}`}
+              {' '}— {totalInPool} player{totalInPool === 1 ? '' : 's'}.
+            </span>
+          </div>
+
           {dbUser && (myTeam || isCreator) && (
             <div className="pt-4">
               <VoiceRoomBar
@@ -274,19 +296,36 @@ export function AuctionPanel({
           )}
 
           {currentPlayer ? (
-            <div className="pt-6 grid lg:grid-cols-3 gap-6 items-center">
+            <div className="pt-6 grid lg:grid-cols-3 gap-6 items-start">
               <div className="lg:col-span-2 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {currentCapacity && (
+                    <span className={`px-2.5 py-0.5 rounded-md border text-[11px] font-bold uppercase tracking-wide ${currentCapacity.badgeClass}`}>
+                      {currentCapacity.label}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-md bg-white/10 border border-white/15 text-[11px] font-semibold text-slate-200">
+                    {currentPlayer.isCapped ? 'Capped' : 'Uncapped'} · {currentPlayer.isOverseas ? 'Overseas' : 'Indian'}
+                  </span>
+                  {currentPlayer.defaultFranchiseCode && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/10 border border-white/15 text-[11px] font-medium text-cyan-200">
+                      Released by {currentPlayer.defaultFranchiseCode}
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-300">
-                  {formatRole(currentPlayer.role)} · {currentPlayer.country}{currentPlayer.isOverseas ? ' (Overseas)' : ' (Domestic)'} · Base {formatCurrencyLakhs(currentPlayer.basePriceLakhs)}
+                  {currentPlayer.country} · Base Price {formatCurrencyLakhs(currentPlayer.basePriceLakhs)}
                 </p>
                 <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-white">
                   {currentPlayer.name}
                 </h2>
-                <p className="text-sm text-slate-300">
-                  {currentPlayer.battingStyle} · {currentPlayer.bowlingStyle}
+                <p className="text-sm text-slate-200">
+                  Bat: <strong className="text-white">{currentPlayer.battingStyle}</strong>
+                  {' · '}
+                  Bowl: <strong className="text-white">{currentPlayer.bowlingStyle && currentPlayer.bowlingStyle !== 'None' ? currentPlayer.bowlingStyle : 'Non-bowler'}</strong>
                 </p>
 
-                <div className="pt-2 flex flex-wrap gap-6 font-mono tabular-nums text-sm">
+                <div className="pt-2 flex flex-wrap gap-5 sm:gap-6 font-mono tabular-nums text-sm">
                   <div>
                     <p className="text-[11px] font-sans text-slate-400">Overall</p>
                     <p className="text-xl font-bold text-white">{currentPlayer.overallRating}</p>
@@ -304,6 +343,15 @@ export function AuctionPanel({
                     <p className="text-xl font-bold text-amber-300">{currentPlayer.fieldingRating}</p>
                   </div>
                 </div>
+
+                {/* Historical Career Snapshot */}
+                <div className="pt-2 flex flex-wrap gap-4 text-[11px] font-mono tabular-nums text-slate-300">
+                  <span>M: <strong className="text-white">{currentPlayer.historicalMatches}</strong></span>
+                  <span>Runs: <strong className="text-emerald-300">{currentPlayer.historicalRuns}</strong></span>
+                  <span>SR: <strong className="text-white">{currentPlayer.historicalSr.toFixed(1)}</strong></span>
+                  <span>Wkts: <strong className="text-sky-300">{currentPlayer.historicalWickets}</strong></span>
+                  <span>Econ: <strong className="text-white">{currentPlayer.historicalEcon > 0 ? currentPlayer.historicalEcon.toFixed(2) : '—'}</strong></span>
+                </div>
               </div>
 
               <div className="bg-white/10 border border-white/15 rounded-xl p-5 space-y-4">
@@ -315,20 +363,28 @@ export function AuctionPanel({
                 </div>
 
                 {highestBidder ? (
-                  <div className="flex items-center gap-3 pt-2 border-t border-white/10">
-                    <FranchiseBadge
-                      code={highestBidder.franchise.code}
-                      primaryColor={highestBidder.franchise.primaryColor}
-                      textColor={highestBidder.franchise.textColor}
-                      size="sm"
-                    />
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white truncate">
-                        {highestBidder.franchise.name}
-                      </p>
-                      <p className="text-[11px] text-slate-300">
-                        {highestBidder.team.isAi ? 'AI Franchise' : highestBidder.owner?.displayName ?? 'Human Owner'}
-                      </p>
+                  <div className="space-y-2 pt-2 border-t border-white/10">
+                    <div className="flex items-center gap-3">
+                      <FranchiseBadge
+                        code={highestBidder.franchise.code}
+                        primaryColor={highestBidder.franchise.primaryColor}
+                        textColor={highestBidder.franchise.textColor}
+                        size="sm"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-white truncate">
+                          {highestBidder.franchise.name}
+                        </p>
+                        <p className="text-[11px] text-slate-300">
+                          {highestBidder.team.isAi ? 'AI Franchise' : highestBidder.owner?.displayName ?? 'Human Owner'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono tabular-nums bg-black/25 rounded-lg px-2.5 py-1.5">
+                      <span className="text-slate-300">Purse Left After Bid</span>
+                      <span className="font-bold text-emerald-300">
+                        {formatCurrencyLakhs(Math.max(0, highestBidder.team.purseRemainingLakhs - state.currentBidLakhs))}
+                      </span>
                     </div>
                   </div>
                 ) : (
@@ -336,6 +392,63 @@ export function AuctionPanel({
                     Opening lot — awaiting first bid.
                   </p>
                 )}
+
+                {/* Contenders actively fighting for this player */}
+                <div className="pt-2 border-t border-white/10 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold uppercase tracking-wide text-cyan-200">
+                      Bid Contenders ({currentLotContenders.filter((c) => c.bidCount > 0).length})
+                    </span>
+                    <span className="text-slate-400">Purse</span>
+                  </div>
+                  {currentLotContenders.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">No bids placed on this lot yet.</p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                      {currentLotContenders.map((c) => {
+                        const tm = teams.find((t) => t.team.id === c.teamId);
+                        if (!tm) return null;
+                        return (
+                          <div
+                            key={c.teamId}
+                            className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11px] ${
+                              c.isLeading
+                                ? 'bg-emerald-500/20 border border-emerald-400/45'
+                                : c.hasPassed
+                                  ? 'bg-black/20 border border-white/10 opacity-65'
+                                  : 'bg-white/5 border border-white/10'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <FranchiseBadge
+                                code={tm.franchise.code}
+                                primaryColor={tm.franchise.primaryColor}
+                                textColor={tm.franchise.textColor}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <p className="font-semibold text-white truncate">
+                                  {tm.franchise.code}{' '}
+                                  <span className={c.isLeading ? 'text-emerald-300' : c.hasPassed ? 'text-slate-400' : 'text-amber-200'}>
+                                    {c.isLeading ? '· LEAD' : c.hasPassed ? '· PASS' : `· ${c.bidCount} bid${c.bidCount === 1 ? '' : 's'}`}
+                                  </span>
+                                </p>
+                                {c.bidCount > 0 && (
+                                  <p className="font-mono text-[10px] text-slate-300">
+                                    High: {formatCurrencyLakhs(c.highestBidLakhs)}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <span className="font-mono font-semibold tabular-nums text-cyan-200 shrink-0">
+                              {formatCurrencyLakhs(tm.team.purseRemainingLakhs)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           ) : (
@@ -416,20 +529,22 @@ export function AuctionPanel({
         </div>
       )}
 
-      {/* Purse Board & Bid Feed */}
+      {/* Auction Table: Franchise Purses, Capacities & Bid Status */}
       <div className="grid lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-cyan-500/20 text-sm font-bold text-slate-100">
-            Franchise Purses & Squads
+          <div className="px-5 py-3.5 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-100">Auction Table — Purses, Capacity &amp; Contenders</span>
+            <span className="text-[11px] text-slate-400">BAT · PACE · SPIN · AR · WK</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
                 <tr>
-                  <th className="py-2.5 px-4">Franchise</th>
-                  <th className="py-2.5 px-3">Controller</th>
-                  <th className="py-2.5 px-3 text-right">Players</th>
+                  <th className="py-2.5 px-4">Franchise &amp; Bid Status</th>
+                  <th className="py-2.5 px-3">Owner</th>
+                  <th className="py-2.5 px-3 text-right">Squad</th>
                   <th className="py-2.5 px-3 text-right">OS</th>
+                  <th className="py-2.5 px-3 text-center">Capacity Breakdown</th>
                   <th className="py-2.5 px-4 text-right">Purse Left</th>
                 </tr>
               </thead>
@@ -437,20 +552,54 @@ export function AuctionPanel({
                 {teams.map((t) => {
                   const sc = squadCounts.find((c) => c.teamId === t.team.id);
                   const passed = state.passedTeamIds.includes(t.team.id);
+                  const leading = state.currentBidderTeamId === t.team.id;
+                  const contender = activeBidderTeamIds.has(t.team.id);
+                  const projectedPurse = leading
+                    ? Math.max(0, t.team.purseRemainingLakhs - state.currentBidLakhs)
+                    : t.team.purseRemainingLakhs;
                   return (
-                    <tr key={t.team.id} className={state.currentBidderTeamId === t.team.id ? 'bg-[#0D6E4F]/5' : ''}>
-                      <td className="py-2.5 px-4 flex items-center gap-2.5">
-                        <FranchiseBadge code={t.franchise.code} primaryColor={t.franchise.primaryColor} textColor={t.franchise.textColor} size="sm" />
-                        <span className="font-medium text-slate-100">{t.franchise.shortName}</span>
-                        {passed && <span className="text-[11px] text-slate-400">(Passed)</span>}
+                    <tr
+                      key={t.team.id}
+                      className={leading ? 'bg-emerald-500/10' : contender ? 'bg-amber-500/5' : ''}
+                    >
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-2.5">
+                          <FranchiseBadge code={t.franchise.code} primaryColor={t.franchise.primaryColor} textColor={t.franchise.textColor} size="sm" />
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-100 whitespace-nowrap">{t.franchise.shortName}</p>
+                            {leading ? (
+                              <span className="text-[10px] font-bold uppercase text-emerald-300">Leading · {formatCurrencyLakhs(state.currentBidLakhs)}</span>
+                            ) : contender ? (
+                              <span className="text-[10px] font-bold uppercase text-amber-300">
+                                {passed ? 'Contended (Passed)' : 'Active Contender'}
+                              </span>
+                            ) : passed ? (
+                              <span className="text-[10px] text-slate-400">Passed</span>
+                            ) : null}
+                          </div>
+                        </div>
                       </td>
-                      <td className="py-2.5 px-3 text-xs text-slate-400">
+                      <td className="py-2.5 px-3 text-xs text-slate-400 whitespace-nowrap">
                         {t.team.isAi ? 'AI' : t.owner?.displayName ?? 'Human'}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{sc?.count ?? 0}/{tournament.maxSquadSize}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{sc?.overseasCount ?? 0}/{tournament.maxOverseas}</td>
-                      <td className="py-2.5 px-4 text-right font-mono font-semibold tabular-nums text-slate-100">
-                        {formatCurrencyLakhs(t.team.purseRemainingLakhs)}
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">{sc?.count ?? 0}/{tournament.maxSquadSize}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">{sc?.overseasCount ?? 0}/{tournament.maxOverseas}</td>
+                      <td className="py-2.5 px-3 text-center font-mono text-[11px] tabular-nums text-slate-300 whitespace-nowrap">
+                        <span className="text-emerald-300">{sc?.battersCount ?? 0}</span>
+                        {' · '}
+                        <span className="text-sky-300">{sc?.pacersCount ?? 0}</span>
+                        {' · '}
+                        <span className="text-teal-300">{sc?.spinnersCount ?? 0}</span>
+                        {' · '}
+                        <span className="text-fuchsia-300">{sc?.allRoundersCount ?? 0}</span>
+                        {' · '}
+                        <span className="text-amber-300">{sc?.keepersCount ?? 0}</span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                        <p className="font-semibold text-slate-100">{formatCurrencyLakhs(t.team.purseRemainingLakhs)}</p>
+                        {leading && (
+                          <p className="text-[10px] text-emerald-300">After: {formatCurrencyLakhs(projectedPurse)}</p>
+                        )}
                       </td>
                     </tr>
                   );
@@ -547,11 +696,12 @@ export function AuctionPanel({
               onChange={(e) => setPoolRole(e.target.value as typeof poolRole)}
               className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#142038]"
             >
-              <option value="all">All Roles</option>
+              <option value="all">All Capacities</option>
               <option value="batter">Batter</option>
               <option value="wicketkeeper">Wicketkeeper</option>
-              <option value="all_rounder">All-Rounder</option>
-              <option value="bowler">Bowler</option>
+              <option value="all_rounder">All-Rounder (Pace/Spin)</option>
+              <option value="pace_bowler">Pace Bowler</option>
+              <option value="spinner">Spinner</option>
             </select>
           </div>
         </div>
@@ -593,8 +743,8 @@ export function AuctionPanel({
                 <tr>
                   <th className="py-2.5 px-4">Lot</th>
                   <th className="py-2.5 px-3">Player</th>
-                  <th className="py-2.5 px-3">Role</th>
-                  <th className="py-2.5 px-3">Country</th>
+                  <th className="py-2.5 px-3">Capacity</th>
+                  <th className="py-2.5 px-3">Country / Prev</th>
                   <th className="py-2.5 px-3 text-right">OVR</th>
                   <th className="py-2.5 px-3 text-right">BAT / BOWL</th>
                   <th className="py-2.5 px-4 text-right">Base Price</th>
@@ -608,26 +758,36 @@ export function AuctionPanel({
                     </td>
                   </tr>
                 ) : (
-                  filteredUpcoming.map(({ player, lotNumber }) => (
-                    <tr key={player.id} className="hover:bg-slate-800/50">
-                      <td className="py-2.5 px-4 font-mono text-xs text-slate-400 tabular-nums">#{lotNumber}</td>
-                      <td className="py-2.5 px-3 font-medium text-slate-100">{player.name}</td>
-                      <td className="py-2.5 px-3 text-xs text-slate-400">{formatRole(player.role)}</td>
-                      <td className="py-2.5 px-3 text-xs text-slate-400">
-                        {player.country}
-                        {player.isOverseas ? ' (OS)' : ''}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-100">
-                        {player.overallRating}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-slate-400">
-                        {player.battingRating} / {player.bowlingRating}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-slate-200">
-                        {formatCurrencyLakhs(player.basePriceLakhs)}
-                      </td>
-                    </tr>
-                  ))
+                  filteredUpcoming.map(({ player, lotNumber }) => {
+                    const cap = getPlayerCapacity(player);
+                    return (
+                      <tr key={player.id} className="hover:bg-slate-800/50">
+                        <td className="py-2.5 px-4 font-mono text-xs text-slate-400 tabular-nums">#{lotNumber}</td>
+                        <td className="py-2.5 px-3">
+                          <p className="font-medium text-slate-100">{player.name}</p>
+                          <p className="text-[10px] text-slate-400">{player.isCapped ? 'Capped' : 'Uncapped'} · {player.bowlingStyle && player.bowlingStyle !== 'None' ? player.bowlingStyle : player.battingStyle}</p>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${cap.badgeClass}`}>
+                            {cap.label}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-400 whitespace-nowrap">
+                          {player.country}{player.isOverseas ? ' (OS)' : ''}
+                          {player.defaultFranchiseCode ? ` · ${player.defaultFranchiseCode}` : ''}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-100">
+                          {player.overallRating}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-slate-400">
+                          {player.battingRating} / {player.bowlingRating}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-slate-200">
+                          {formatCurrencyLakhs(player.basePriceLakhs)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -638,8 +798,8 @@ export function AuctionPanel({
               <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left sticky top-0">
                 <tr>
                   <th className="py-2.5 px-4">Player</th>
-                  <th className="py-2.5 px-3">Role</th>
-                  <th className="py-2.5 px-3">Country</th>
+                  <th className="py-2.5 px-3">Capacity</th>
+                  <th className="py-2.5 px-3">Country / Prev</th>
                   <th className="py-2.5 px-3 text-right">OVR</th>
                   <th className="py-2.5 px-4 text-right">Base Price</th>
                 </tr>
@@ -652,22 +812,29 @@ export function AuctionPanel({
                     </td>
                   </tr>
                 ) : (
-                  filteredUnsold.map((player) => (
-                    <tr key={player.id} className="hover:bg-slate-800/50">
-                      <td className="py-2.5 px-4 font-medium text-slate-100">{player.name}</td>
-                      <td className="py-2.5 px-3 text-xs text-slate-400">{formatRole(player.role)}</td>
-                      <td className="py-2.5 px-3 text-xs text-slate-400">
-                        {player.country}
-                        {player.isOverseas ? ' (OS)' : ''}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-100">
-                        {player.overallRating}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-slate-200">
-                        {formatCurrencyLakhs(player.basePriceLakhs)}
-                      </td>
-                    </tr>
-                  ))
+                  filteredUnsold.map((player) => {
+                    const cap = getPlayerCapacity(player);
+                    return (
+                      <tr key={player.id} className="hover:bg-slate-800/50">
+                        <td className="py-2.5 px-4 font-medium text-slate-100">{player.name}</td>
+                        <td className="py-2.5 px-3">
+                          <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${cap.badgeClass}`}>
+                            {cap.label}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-400 whitespace-nowrap">
+                          {player.country}{player.isOverseas ? ' (OS)' : ''}
+                          {player.defaultFranchiseCode ? ` · ${player.defaultFranchiseCode}` : ''}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-100">
+                          {player.overallRating}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-slate-200">
+                          {formatCurrencyLakhs(player.basePriceLakhs)}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -678,8 +845,10 @@ export function AuctionPanel({
               <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left sticky top-0">
                 <tr>
                   <th className="py-2.5 px-4">Player</th>
-                  <th className="py-2.5 px-3">Role</th>
+                  <th className="py-2.5 px-3">Capacity</th>
                   <th className="py-2.5 px-3">Sold To</th>
+                  <th className="py-2.5 px-3 text-right">Team Purse</th>
+                  <th className="py-2.5 px-3">Contenders</th>
                   <th className="py-2.5 px-3 text-right">Round</th>
                   <th className="py-2.5 px-4 text-right">Hammer Price</th>
                 </tr>
@@ -687,20 +856,31 @@ export function AuctionPanel({
               <tbody className="divide-y divide-cyan-500/15">
                 {filteredSold.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-xs text-slate-400">
+                    <td colSpan={7} className="py-8 text-center text-xs text-slate-400">
                       {soldLots.length === 0 ? 'No players sold yet.' : 'No sold players match your filter.'}
                     </td>
                   </tr>
                 ) : (
                   filteredSold.map((lot) => {
                     const tm = teams.find((x) => x.team.id === lot.teamId);
+                    const cap = getPlayerCapacity(lot.player);
+                    const contenderCodes = (lot.contenderTeamIds ?? [lot.teamId])
+                      .map((id) => teams.find((x) => x.team.id === id)?.franchise.code)
+                      .filter((c): c is string => Boolean(c));
                     return (
                       <tr key={lot.id} className="hover:bg-slate-800/50">
-                        <td className="py-2.5 px-4 font-medium text-slate-100">{lot.player.name}</td>
-                        <td className="py-2.5 px-3 text-xs text-slate-400">{formatRole(lot.player.role)}</td>
+                        <td className="py-2.5 px-4">
+                          <p className="font-medium text-slate-100">{lot.player.name}</p>
+                          <p className="text-[10px] text-slate-400">{lot.player.country}{lot.player.isOverseas ? ' (OS)' : ''}</p>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className={`inline-block px-2 py-0.5 rounded border text-[11px] font-semibold whitespace-nowrap ${cap.badgeClass}`}>
+                            {cap.label}
+                          </span>
+                        </td>
                         <td className="py-2.5 px-3">
                           {tm ? (
-                            <div className="inline-flex items-center gap-2">
+                            <div className="inline-flex items-center gap-2 whitespace-nowrap">
                               <FranchiseBadge
                                 code={tm.franchise.code}
                                 primaryColor={tm.franchise.primaryColor}
@@ -713,8 +893,19 @@ export function AuctionPanel({
                             <span className="text-xs text-slate-400">—</span>
                           )}
                         </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-cyan-200 whitespace-nowrap">
+                          {tm ? formatCurrencyLakhs(tm.team.purseRemainingLakhs) : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-300">
+                          <span className="font-mono font-semibold text-amber-200 mr-1">
+                            {contenderCodes.length}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            ({contenderCodes.join(', ')})
+                          </span>
+                        </td>
                         <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-slate-400">R{lot.round}</td>
-                        <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-emerald-400">
+                        <td className="py-2.5 px-4 text-right font-mono text-xs font-semibold tabular-nums text-emerald-400 whitespace-nowrap">
                           {formatCurrencyLakhs(lot.bidLakhs)}
                         </td>
                       </tr>

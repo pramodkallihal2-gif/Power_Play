@@ -284,12 +284,16 @@ export function getRoomOnlineUsers(room: string): number[] {
   return Array.from(roomPresence.get(room) ?? []);
 }
 
-export function getGlobalOnlineUserCount(): number {
+export function getGlobalOnlineUserIds(): number[] {
   const ids = new Set<number>();
   for (const client of clients) {
     if (client.ws.readyState === WebSocket.OPEN && client.userId !== undefined) {
       ids.add(client.userId);
     }
   }
-  return ids.size;
+  return Array.from(ids);
+}
+
+export function getGlobalOnlineUserCount(): number {
+  return getGlobalOnlineUserIds().length;
 }

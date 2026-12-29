@@ -27,7 +27,7 @@ import {
 } from './src/db/schema.ts';
 import { requireAuth, optionalAuth, requireAdmin, type AuthRequest } from './src/middleware/auth.ts';
 import { ensureSeedData } from './src/server/seed-db.ts';
-import { broadcastRoom, broadcastRoomToUsers, broadcastUser, getGlobalOnlineUserCount, getRoomOnlineUsers, initWebSocketServer } from './src/server/ws-hub.ts';
+import { broadcastRoom, broadcastRoomToUsers, broadcastUser, getGlobalOnlineUserCount, getGlobalOnlineUserIds, getRoomOnlineUsers, initWebSocketServer } from './src/server/ws-hub.ts';
 import { selectAiRetentions } from './src/server/ai-manager.ts';
 import {
   completeAuctionAndScheduleLeague,
@@ -131,6 +131,49 @@ app.get('/api/players', async (req, res) => {
 // ========================
 app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
   res.json({ user: req.dbUser });
+});
+
+app.post('/api/me/heartbeat', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      elapsedSeconds: z.number().finite().min(0).max(120).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    const requested = parsed.success ? Math.round(parsed.data.elapsedSeconds ?? 0) : 0;
+
+    const now = Date.now();
+    const [existing] = await db
+      .select({ lastActiveAt: users.lastActiveAt, totalPlaySeconds: users.totalPlaySeconds })
+      .from(users)
+      .where(eq(users.id, req.dbUser!.id))
+      .limit(1);
+
+    // Server-side clamp so play time cannot be spoofed faster than real wall-clock elapsed time
+    const serverGapSec = existing?.lastActiveAt
+      ? Math.max(0, Math.floor((now - new Date(existing.lastActiveAt).getTime()) / 1000))
+      : 0;
+    const creditSec = Math.max(0, Math.min(requested, Math.max(15, serverGapSec + 5), 90));
+
+    const [updated] = await db
+      .update(users)
+      .set({
+        totalPlaySeconds: sql`${users.totalPlaySeconds} + ${creditSec}`,
+        lastActiveAt: new Date(now),
+      })
+      .where(eq(users.id, req.dbUser!.id))
+      .returning({
+        totalPlaySeconds: users.totalPlaySeconds,
+        lastActiveAt: users.lastActiveAt,
+      });
+
+    res.json({
+      totalPlaySeconds: updated?.totalPlaySeconds ?? existing?.totalPlaySeconds ?? 0,
+      lastActiveAt: updated?.lastActiveAt ?? new Date(now),
+    });
+  } catch (err) {
+    console.error('Heartbeat failed:', err);
+    res.status(500).json({ error: 'Failed to record play time.' });
+  }
 });
 
 app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
@@ -2510,8 +2553,12 @@ app.post('/api/tournaments/:id/trades/window', requireAuth, async (req: AuthRequ
       res.status(403).json({ error: 'Only the tournament host can close or reopen the trade window.' });
       return;
     }
-    const closed = req.body?.closed === true;
-    const tradeWindow = await setTradeWindowClosedByHost(tid, closed);
+    const parsed = z.object({ closed: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Specify closed as true or false.' });
+      return;
+    }
+    const tradeWindow = await setTradeWindowClosedByHost(tid, parsed.data.closed);
     res.json({ tradeWindow });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update trade window.' });
@@ -2663,7 +2710,7 @@ app.post('/api/reports', requireAuth, async (req: AuthRequest, res) => {
 
 app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
   try {
-    const [userList, reportList, allTournaments, allTeams, allFranchises, allMatches, pCount] = await Promise.all([
+    const [userList, userCountRows, reportList, allTournaments, allTeams, allFranchises, allMatches, pCount] = await Promise.all([
       db
         .select({
           id: users.id,
@@ -2671,11 +2718,14 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
           email: users.email,
           displayName: users.displayName,
           role: users.role,
+          totalPlaySeconds: users.totalPlaySeconds,
+          lastActiveAt: users.lastActiveAt,
           createdAt: users.createdAt,
         })
         .from(users)
-        .orderBy(desc(users.id))
-        .limit(100),
+        .orderBy(desc(users.lastActiveAt), desc(users.id))
+        .limit(500),
+      db.select({ count: sql<number>`count(*)::int` }).from(users),
       db.select().from(reports).orderBy(desc(reports.id)).limit(50),
       db.select().from(tournaments).orderBy(desc(tournaments.updatedAt)),
       db.select().from(tournamentTeams),
@@ -2697,6 +2747,8 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
           email: users.email,
           displayName: users.displayName,
           role: users.role,
+          totalPlaySeconds: users.totalPlaySeconds,
+          lastActiveAt: users.lastActiveAt,
           createdAt: users.createdAt,
         })
         .from(users)
@@ -2707,7 +2759,36 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
     const franchiseMap = new Map(allFranchises.map((f) => [f.id, f]));
     const teamMap = new Map(allTeams.map((tm) => [tm.id, tm]));
     const tournamentMap = new Map(allTournaments.map((t) => [t.id, t]));
+    const globalOnlineSet = new Set(getGlobalOnlineUserIds());
     const now = Date.now();
+
+    // Compute per-user league count & matches played from tournament teams
+    const userTournamentsMap = new Map<number, Set<number>>();
+    const userMatchesMap = new Map<number, number>();
+    for (const tm of allTeams) {
+      if (!tm.ownerUserId) continue;
+      if (!userTournamentsMap.has(tm.ownerUserId)) userTournamentsMap.set(tm.ownerUserId, new Set());
+      userTournamentsMap.get(tm.ownerUserId)!.add(tm.tournamentId);
+      userMatchesMap.set(tm.ownerUserId, (userMatchesMap.get(tm.ownerUserId) ?? 0) + tm.played);
+    }
+
+    const enrichedUsers = userList.map((u) => {
+      const lastActiveMs = u.lastActiveAt ? new Date(u.lastActiveAt).getTime() : 0;
+      const recentlyActive = lastActiveMs > 0 && now - lastActiveMs < 2 * 60 * 1000;
+      return {
+        id: u.id,
+        username: u.username,
+        email: u.email,
+        displayName: u.displayName,
+        role: u.role,
+        totalPlaySeconds: u.totalPlaySeconds ?? 0,
+        lastActiveAt: u.lastActiveAt,
+        createdAt: u.createdAt,
+        online: globalOnlineSet.has(u.id) || recentlyActive,
+        tournamentsJoined: userTournamentsMap.get(u.id)?.size ?? 0,
+        matchesPlayed: userMatchesMap.get(u.id) ?? 0,
+      };
+    });
 
     const activeMatches = allMatches
       .filter((m) => m.status === 'lobby' || m.status === 'toss' || m.status === 'in_progress')
@@ -2729,7 +2810,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
               email: u?.email ?? 'unknown',
               displayName: u?.displayName ?? 'Owner',
               franchiseCode: f?.code ?? 'TEAM',
-              online: onlineIds.has(tm.ownerUserId!),
+              online: onlineIds.has(tm.ownerUserId!) || globalOnlineSet.has(tm.ownerUserId!),
             };
           });
         const updatedMs = new Date(m.updatedAt).getTime();
@@ -2774,17 +2855,23 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
         };
       });
 
+    const onlineCount = Math.max(
+      getGlobalOnlineUserCount(),
+      enrichedUsers.filter((u) => u.online).length,
+    );
+
     res.json({
-      users: userList,
+      users: enrichedUsers,
       reports: reportList,
       activeMatches,
       runningTournaments,
       counts: {
+        totalUsers: userCountRows[0]?.count ?? enrichedUsers.length,
         tournaments: allTournaments.length,
         players: pCount[0]?.count ?? 0,
         matches: allMatches.length,
         activeMatches: activeMatches.length,
-        onlineUsers: getGlobalOnlineUserCount(),
+        onlineUsers: onlineCount,
       },
     });
   } catch (err) {

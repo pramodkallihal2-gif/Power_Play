@@ -10,9 +10,9 @@ import {
   tournamentTeams,
 } from '../db/schema.ts';
 import { and, eq, lte, notInArray, sql } from 'drizzle-orm';
-import { aiShouldBid, type AuctionMarketContext } from './ai-manager.ts';
+import { aiShouldBid, computeAiMaxBid, type AuctionMarketContext } from './ai-manager.ts';
 import { isSpinBowler } from './cricket-engine.ts';
-import { nextBidIncrementLakhs } from '../lib/format.ts';
+import { isSpinStyle, nextBidIncrementLakhs } from '../lib/format.ts';
 import { getAuctionBlock, getAuctionBlockRank } from '../lib/auction-blocks.ts';
 import { broadcastRoom, broadcastUser } from './ws-hub.ts';
 import { generateLeagueFixtures } from './schedule-service.ts';
@@ -36,16 +36,35 @@ export async function initializeMegaAuction(tournamentId: number) {
     .limit(1);
   if (existing.length > 0) return existing[0];
 
+  const [tournamentRow] = await db
+    .select()
+    .from(tournaments)
+    .where(eq(tournaments.id, tournamentId))
+    .limit(1);
+
+  const participatingTeams = await db
+    .select({ code: franchises.code })
+    .from(tournamentTeams)
+    .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+    .where(eq(tournamentTeams.tournamentId, tournamentId));
+  const participatingCodes = new Set(participatingTeams.map((t) => t.code));
+
   const takenRows = await db
     .select({ playerId: tournamentSquadPlayers.playerId })
     .from(tournamentSquadPlayers)
     .where(eq(tournamentSquadPlayers.tournamentId, tournamentId));
   const takenIds = takenRows.map((r) => r.playerId);
 
-  const pool =
+  const rawPool =
     takenIds.length > 0
       ? await db.select().from(players).where(notInArray(players.id, takenIds))
       : await db.select().from(players);
+
+  // In Human-Only mode (no AI-managed franchises), auction ONLY released players of participating teams!
+  const pool =
+    tournamentRow && tournamentRow.aiFillEmptyTeams === false
+      ? rawPool.filter((p) => Boolean(p.defaultFranchiseCode && participatingCodes.has(p.defaultFranchiseCode)))
+      : rawPool;
 
   // Group into IPL-style auction blocks (Marquee, Indian/Overseas Capped/Uncapped × Role)
   // and shuffle inside each block so players come out block-by-block!
@@ -129,6 +148,21 @@ export async function getAuctionSnapshot(tournamentId: number) {
     ? await db.select().from(players).where(eq(players.id, state.currentPlayerId)).limit(1)
     : [null];
 
+  const [tournamentRow] = await db
+    .select()
+    .from(tournaments)
+    .where(eq(tournaments.id, tournamentId))
+    .limit(1);
+
+  const participatingTeams = await db
+    .select({ teamId: tournamentTeams.id, code: franchises.code })
+    .from(tournamentTeams)
+    .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+    .where(eq(tournamentTeams.tournamentId, tournamentId));
+  const participatingFranchiseCodes = participatingTeams.map((t) => t.code);
+  const poolScope: 'human_only_released' | 'full_pool' =
+    tournamentRow && tournamentRow.aiFillEmptyTeams === false ? 'human_only_released' : 'full_pool';
+
   const recentBids = await db
     .select({
       id: auctionBids.id,
@@ -144,19 +178,110 @@ export async function getAuctionSnapshot(tournamentId: number) {
     .innerJoin(players, eq(auctionBids.playerId, players.id))
     .where(eq(auctionBids.tournamentId, tournamentId))
     .orderBy(sql`${auctionBids.id} DESC`)
-    .limit(20);
+    .limit(30);
 
-  const squadCounts = await db
+  // Load all bids for this tournament so we can compute exact active contenders & sold-lot contenders
+  const allLotBids = await db
+    .select({
+      id: auctionBids.id,
+      playerId: auctionBids.playerId,
+      teamId: auctionBids.teamId,
+      bidLakhs: auctionBids.bidLakhs,
+      eventType: auctionBids.eventType,
+      round: auctionBids.round,
+      createdAt: auctionBids.createdAt,
+    })
+    .from(auctionBids)
+    .where(eq(auctionBids.tournamentId, tournamentId))
+    .orderBy(sql`${auctionBids.id} DESC`);
+
+  // Current lot contenders (every team that placed a bid or passed on the current player in this round)
+  const currentLotBids = state.currentPlayerId
+    ? allLotBids.filter((b) => b.playerId === state.currentPlayerId && b.round === state.round)
+    : [];
+
+  const contenderMap = new Map<
+    number,
+    { teamId: number; highestBidLakhs: number; bidCount: number; lastEvent: string; isLeading: boolean; hasPassed: boolean }
+  >();
+  for (const b of currentLotBids) {
+    const existing = contenderMap.get(b.teamId);
+    if (!existing) {
+      contenderMap.set(b.teamId, {
+        teamId: b.teamId,
+        highestBidLakhs: b.eventType === 'bid' ? b.bidLakhs : 0,
+        bidCount: b.eventType === 'bid' ? 1 : 0,
+        lastEvent: b.eventType,
+        isLeading: state.currentBidderTeamId === b.teamId,
+        hasPassed: state.passedTeamIds.includes(b.teamId),
+      });
+    } else {
+      if (b.eventType === 'bid') {
+        existing.highestBidLakhs = Math.max(existing.highestBidLakhs, b.bidLakhs);
+        existing.bidCount += 1;
+      }
+      if (state.passedTeamIds.includes(b.teamId)) existing.hasPassed = true;
+    }
+  }
+  const currentLotContenders = Array.from(contenderMap.values())
+    .filter((c) => c.bidCount > 0 || c.hasPassed)
+    .sort((a, b) => {
+      if (a.isLeading !== b.isLeading) return a.isLeading ? -1 : 1;
+      if (b.highestBidLakhs !== a.highestBidLakhs) return b.highestBidLakhs - a.highestBidLakhs;
+      return (a.hasPassed ? 1 : 0) - (b.hasPassed ? 1 : 0);
+    });
+
+  // Compute detailed squad capacity counts per team (BAT / PACE / SPIN / AR / WK)
+  const squadRowsAll = await db
     .select({
       teamId: tournamentSquadPlayers.teamId,
-      count: sql<number>`count(*)::int`,
-      overseasCount: sql<number>`sum(case when ${players.isOverseas} then 1 else 0 end)::int`,
-      keepersCount: sql<number>`sum(case when ${players.role} = 'wicketkeeper' then 1 else 0 end)::int`,
+      role: players.role,
+      bowlingStyle: players.bowlingStyle,
+      isOverseas: players.isOverseas,
     })
     .from(tournamentSquadPlayers)
     .innerJoin(players, eq(tournamentSquadPlayers.playerId, players.id))
-    .where(eq(tournamentSquadPlayers.tournamentId, tournamentId))
-    .groupBy(tournamentSquadPlayers.teamId);
+    .where(eq(tournamentSquadPlayers.tournamentId, tournamentId));
+
+  const squadCountMap = new Map<
+    number,
+    {
+      teamId: number;
+      count: number;
+      overseasCount: number;
+      keepersCount: number;
+      battersCount: number;
+      pacersCount: number;
+      spinnersCount: number;
+      allRoundersCount: number;
+    }
+  >();
+  for (const r of squadRowsAll) {
+    let sc = squadCountMap.get(r.teamId);
+    if (!sc) {
+      sc = {
+        teamId: r.teamId,
+        count: 0,
+        overseasCount: 0,
+        keepersCount: 0,
+        battersCount: 0,
+        pacersCount: 0,
+        spinnersCount: 0,
+        allRoundersCount: 0,
+      };
+      squadCountMap.set(r.teamId, sc);
+    }
+    sc.count += 1;
+    if (r.isOverseas) sc.overseasCount += 1;
+    if (r.role === 'wicketkeeper') sc.keepersCount += 1;
+    else if (r.role === 'batter') sc.battersCount += 1;
+    else if (r.role === 'all_rounder') sc.allRoundersCount += 1;
+    else if (r.role === 'bowler') {
+      if (isSpinStyle(r.bowlingStyle)) sc.spinnersCount += 1;
+      else sc.pacersCount += 1;
+    }
+  }
+  const squadCounts = Array.from(squadCountMap.values());
 
   const upcomingIds = state.nominationOrder.slice(state.currentIndex + 1);
   const unsoldIds = state.unsoldPlayerIds ?? [];
@@ -172,7 +297,21 @@ export async function getAuctionSnapshot(tournamentId: number) {
     .map((id) => playerMap.get(id))
     .filter((p): p is typeof players.$inferSelect => Boolean(p));
 
-  const soldRows = await db
+  // Build map of distinct bidder teamIds per player+round for sold lots table
+  const biddersByPlayerRound = new Map<string, Set<number>>();
+  for (const b of allLotBids) {
+    if (b.eventType === 'bid' || b.eventType === 'sold') {
+      const k = `${b.playerId}:${b.round}`;
+      let s = biddersByPlayerRound.get(k);
+      if (!s) {
+        s = new Set<number>();
+        biddersByPlayerRound.set(k, s);
+      }
+      s.add(b.teamId);
+    }
+  }
+
+  const soldRowsRaw = await db
     .select({
       id: auctionBids.id,
       playerId: auctionBids.playerId,
@@ -186,6 +325,15 @@ export async function getAuctionSnapshot(tournamentId: number) {
     .innerJoin(players, eq(auctionBids.playerId, players.id))
     .where(and(eq(auctionBids.tournamentId, tournamentId), eq(auctionBids.eventType, 'sold')))
     .orderBy(sql`${auctionBids.id} DESC`);
+
+  const soldRows = soldRowsRaw.map((row) => {
+    const contenders = Array.from(biddersByPlayerRound.get(`${row.playerId}:${row.round}`) ?? new Set([row.teamId]));
+    return {
+      ...row,
+      contenderTeamIds: contenders,
+      contenderCount: contenders.length,
+    };
+  });
 
   const currentBlock = currentPlayer ? getAuctionBlock(currentPlayer) : null;
   const blockCounts = new Map<string, number>();
@@ -202,7 +350,11 @@ export async function getAuctionSnapshot(tournamentId: number) {
     currentPlayer,
     currentBlock,
     blockSummary,
+    poolScope,
+    participatingFranchiseCodes,
     recentBids,
+    currentLotContenders,
+    currentLotBids: currentLotBids.filter((b) => b.eventType === 'bid').slice(0, 12),
     squadCounts,
     nextBidLakhs: currentPlayer
       ? state.currentBidderTeamId === null
@@ -360,6 +512,254 @@ export async function placeAuctionBid(
   return res;
 }
 
+async function buildAuctionMarketContext(
+  state: typeof auctionStates.$inferSelect,
+): Promise<AuctionMarketContext> {
+  const remainingIds = [
+    ...state.nominationOrder.slice(state.currentIndex + 1),
+    ...state.unsoldPlayerIds,
+  ];
+  const market: AuctionMarketContext = {
+    remainingCount: remainingIds.length,
+    remainingByRole: { batter: 0, bowler: 0, all_rounder: 0, wicketkeeper: 0 },
+    remainingPacers: 0,
+    remainingSpinners: 0,
+    remainingIndianCapped: 0,
+    remainingStars: 0,
+    round: state.round,
+  };
+  if (remainingIds.length > 0) {
+    const remRows = await db
+      .select({
+        role: players.role,
+        bowlingStyle: players.bowlingStyle,
+        isOverseas: players.isOverseas,
+        isCapped: players.isCapped,
+        overallRating: players.overallRating,
+      })
+      .from(players)
+      .where(sql`${players.id} IN (${sql.join(remainingIds.map((id) => sql`${id}`), sql`, `)})`);
+    for (const rr of remRows) {
+      if (rr.role in market.remainingByRole) {
+        market.remainingByRole[rr.role as keyof AuctionMarketContext['remainingByRole']]++;
+      }
+      if (rr.role === 'bowler' || rr.role === 'all_rounder') {
+        if (isSpinBowler(rr.bowlingStyle)) market.remainingSpinners++;
+        else market.remainingPacers++;
+      }
+      if (!rr.isOverseas && rr.isCapped) market.remainingIndianCapped++;
+      if (rr.overallRating >= 85) market.remainingStars++;
+    }
+  }
+  return market;
+}
+
+function computeAuctionBiddingWarPrice(
+  startBid: number,
+  runnerUpMax: number,
+  winnerMax: number,
+): { winningBid: number; runnerUpBid: number } {
+  let price = startBid;
+  let runnerUpBid = startBid;
+  let guard = 0;
+  while (price <= runnerUpMax && guard < 120) {
+    const next = price + nextBidIncrementLakhs(price);
+    if (next > winnerMax) break;
+    runnerUpBid = price;
+    price = next;
+    guard++;
+  }
+  const finalWin = Math.min(price, winnerMax);
+  return {
+    winningBid: finalWin,
+    runnerUpBid: Math.min(runnerUpBid, runnerUpMax, finalWin),
+  };
+}
+
+/**
+ * Resolves the entire AI bidding war strategically using each AI franchise's
+ * current squad composition, remaining purse, role needs, and live market scarcity.
+ * Returns whether any AI team placed/held a winning bid (if none want the player,
+ * the lot stays unbid and gets skipped as unsold).
+ */
+export async function resolveAiBiddingWar(
+  tournamentId: number,
+): Promise<{ bidderChanged: boolean; wonByAi: boolean; skippedNoInterest: boolean }> {
+  const [tournament] = await db
+    .select()
+    .from(tournaments)
+    .where(eq(tournaments.id, tournamentId))
+    .limit(1);
+  if (!tournament) return { bidderChanged: false, wonByAi: false, skippedNoInterest: false };
+
+  const [state] = await db
+    .select()
+    .from(auctionStates)
+    .where(eq(auctionStates.tournamentId, tournamentId))
+    .limit(1);
+  if (!state || state.status !== 'active' || !state.currentPlayerId) {
+    return { bidderChanged: false, wonByAi: false, skippedNoInterest: false };
+  }
+
+  const [player] = await db
+    .select()
+    .from(players)
+    .where(eq(players.id, state.currentPlayerId))
+    .limit(1);
+  if (!player) return { bidderChanged: false, wonByAi: false, skippedNoInterest: false };
+
+  const market = await buildAuctionMarketContext(state);
+  const teamSnapshots = await getTeamAiSnapshot(tournamentId, tournament);
+  const aiTeams = teamSnapshots.filter((t) => t.row.isAi || t.row.aiTakeoverActive);
+  if (aiTeams.length === 0) {
+    return {
+      bidderChanged: false,
+      wonByAi: false,
+      skippedNoInterest: state.currentBidderTeamId === null,
+    };
+  }
+
+  const startPrice =
+    state.currentBidderTeamId === null
+      ? player.basePriceLakhs
+      : state.currentBidLakhs + nextBidIncrementLakhs(state.currentBidLakhs);
+
+  type Candidate = {
+    item: (typeof teamSnapshots)[number];
+    maxBid: number;
+    isCurrentLeader: boolean;
+    rankScore: number;
+  };
+  const contenders: Candidate[] = [];
+
+  for (const item of aiTeams) {
+    const isCurrentLeader = item.row.id === state.currentBidderTeamId;
+    if (!isCurrentLeader && state.passedTeamIds.includes(item.row.id)) continue;
+
+    const squad = item.snapshot.squad;
+    const osCount = squad.filter((p) => p.isOverseas).length;
+    const eligibleSlots =
+      isCurrentLeader ||
+      (squad.length < tournament.maxSquadSize &&
+        (!player.isOverseas || osCount < tournament.maxOverseas) &&
+        item.row.purseRemainingLakhs >= startPrice);
+    if (!eligibleSlots) continue;
+
+    let maxBid = computeAiMaxBid(item.snapshot, player, market);
+    // In Round 2 (accelerated round), allow AI teams short of minSquadSize to pick up unbid players at base price
+    if (
+      state.round >= 2 &&
+      state.currentBidderTeamId === null &&
+      squad.length < tournament.minSquadSize &&
+      maxBid < player.basePriceLakhs &&
+      item.row.purseRemainingLakhs >= player.basePriceLakhs
+    ) {
+      maxBid = player.basePriceLakhs;
+    }
+
+    const tieBreak = ((item.row.id * 17 + state.version * 31) % 100) / 1000;
+    if (isCurrentLeader) {
+      // Leader already committed currentBidLakhs; compare its true valuation against challengers
+      contenders.push({
+        item,
+        maxBid: Math.max(state.currentBidLakhs, maxBid),
+        isCurrentLeader: true,
+        rankScore: Math.max(state.currentBidLakhs, maxBid) + tieBreak,
+      });
+    } else if (maxBid >= startPrice) {
+      contenders.push({
+        item,
+        maxBid: Math.min(maxBid, item.row.purseRemainingLakhs),
+        isCurrentLeader: false,
+        rankScore: Math.min(maxBid, item.row.purseRemainingLakhs) + tieBreak,
+      });
+    }
+  }
+
+  contenders.sort((a, b) => b.rankScore - a.rankScore);
+
+  if (contenders.length === 0) {
+    return {
+      bidderChanged: false,
+      wonByAi: false,
+      skippedNoInterest: state.currentBidderTeamId === null,
+    };
+  }
+
+  const winner = contenders[0];
+  const runnerUp = contenders[1] ?? null;
+
+  // If the current AI leader already holds the highest valuation and no challenger meets startPrice
+  if (winner.isCurrentLeader && (!runnerUp || runnerUp.maxBid < startPrice)) {
+    return { bidderChanged: false, wonByAi: true, skippedNoInterest: false };
+  }
+
+  let winningBid = startPrice;
+  let runnerUpBid: number | null = null;
+  let runnerUpTeamId: number | null = null;
+
+  if (!runnerUp) {
+    winningBid = startPrice;
+  } else {
+    const war = computeAuctionBiddingWarPrice(startPrice, runnerUp.maxBid, winner.maxBid);
+    winningBid = Math.min(war.winningBid, winner.item.row.purseRemainingLakhs);
+    if (!runnerUp.isCurrentLeader && war.runnerUpBid >= startPrice && war.runnerUpBid < winningBid) {
+      runnerUpTeamId = runnerUp.item.row.id;
+      runnerUpBid = Math.min(war.runnerUpBid, runnerUp.item.row.purseRemainingLakhs);
+    }
+  }
+
+  const committed = await db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select()
+      .from(auctionStates)
+      .where(eq(auctionStates.id, state.id))
+      .for('update');
+    if (!locked || locked.version !== state.version || locked.status !== 'active') {
+      return false;
+    }
+
+    if (runnerUpTeamId !== null && runnerUpBid !== null) {
+      await tx.insert(auctionBids).values({
+        tournamentId,
+        playerId: player.id,
+        teamId: runnerUpTeamId,
+        bidLakhs: runnerUpBid,
+        eventType: 'bid',
+        round: locked.round,
+      });
+    }
+
+    await tx
+      .update(auctionStates)
+      .set({
+        currentBidLakhs: winningBid,
+        currentBidderTeamId: winner.item.row.id,
+        timerEndsAt: new Date(Date.now() + 25 * 1000),
+        version: locked.version + 1,
+        updatedAt: new Date(),
+      })
+      .where(eq(auctionStates.id, locked.id));
+
+    await tx.insert(auctionBids).values({
+      tournamentId,
+      playerId: player.id,
+      teamId: winner.item.row.id,
+      bidLakhs: winningBid,
+      eventType: 'bid',
+      round: locked.round,
+    });
+
+    return true;
+  });
+
+  return {
+    bidderChanged: committed,
+    wonByAi: true,
+    skippedNoInterest: false,
+  };
+}
+
 export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3): Promise<number> {
   let bidsPlaced = 0;
   for (let round = 0; round < maxRounds; round++) {
@@ -384,42 +784,7 @@ export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3
       .limit(1);
     if (!player) break;
 
-    const remainingIds = [
-      ...state.nominationOrder.slice(state.currentIndex + 1),
-      ...state.unsoldPlayerIds,
-    ];
-    const market: AuctionMarketContext = {
-      remainingCount: remainingIds.length,
-      remainingByRole: { batter: 0, bowler: 0, all_rounder: 0, wicketkeeper: 0 },
-      remainingPacers: 0,
-      remainingSpinners: 0,
-      remainingIndianCapped: 0,
-      remainingStars: 0,
-      round: state.round,
-    };
-    if (remainingIds.length > 0) {
-      const remRows = await db
-        .select({
-          role: players.role,
-          bowlingStyle: players.bowlingStyle,
-          isOverseas: players.isOverseas,
-          isCapped: players.isCapped,
-          overallRating: players.overallRating,
-        })
-        .from(players)
-        .where(sql`${players.id} IN (${sql.join(remainingIds.map((id) => sql`${id}`), sql`, `)})`);
-      for (const rr of remRows) {
-        if (rr.role in market.remainingByRole) {
-          market.remainingByRole[rr.role as keyof AuctionMarketContext['remainingByRole']]++;
-        }
-        if (rr.role === 'bowler' || rr.role === 'all_rounder') {
-          if (isSpinBowler(rr.bowlingStyle)) market.remainingSpinners++;
-          else market.remainingPacers++;
-        }
-        if (!rr.isOverseas && rr.isCapped) market.remainingIndianCapped++;
-        if (rr.overallRating >= 85) market.remainingStars++;
-      }
-    }
+    const market = await buildAuctionMarketContext(state);
 
     const teamSnapshots = await getTeamAiSnapshot(tournamentId, tournament);
     const aiTeams = teamSnapshots.filter(
@@ -490,9 +855,18 @@ export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3
 }
 
 export async function passAuctionLot(tournamentId: number, teamId: number): Promise<void> {
-  let shouldResolve = false;
+  let allActiveHumansPassed = false;
+  let humanLeads = false;
+  let hasAiTeams = false;
 
   await db.transaction(async (tx) => {
+    const [tournament] = await tx
+      .select()
+      .from(tournaments)
+      .where(eq(tournaments.id, tournamentId))
+      .limit(1);
+    if (!tournament) throw new Error('Tournament not found.');
+
     const [state] = await tx
       .select()
       .from(auctionStates)
@@ -505,6 +879,13 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
       throw new Error('The highest bidder cannot pass on their own bid.');
     }
     if (state.passedTeamIds.includes(teamId)) return;
+
+    const [player] = await tx
+      .select()
+      .from(players)
+      .where(eq(players.id, state.currentPlayerId))
+      .limit(1);
+    if (!player) throw new Error('Current player not found.');
 
     const updatedPassed = [...state.passedTeamIds, teamId];
     await tx
@@ -525,27 +906,79 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
       round: state.round,
     });
 
-    // If all human teams passed and no higher AI bid exists, auto-hammer the lot!
     const allTeams = await tx
       .select()
       .from(tournamentTeams)
       .where(eq(tournamentTeams.tournamentId, tournamentId));
+    hasAiTeams = allTeams.some((t) => t.isAi || t.aiTakeoverActive);
+
+    const squadRows = await tx
+      .select({ teamId: tournamentSquadPlayers.teamId, isOverseas: players.isOverseas })
+      .from(tournamentSquadPlayers)
+      .innerJoin(players, eq(tournamentSquadPlayers.playerId, players.id))
+      .where(eq(tournamentSquadPlayers.tournamentId, tournamentId));
+
+    const squadSizeMap = new Map<number, number>();
+    const osCountMap = new Map<number, number>();
+    for (const r of squadRows) {
+      squadSizeMap.set(r.teamId, (squadSizeMap.get(r.teamId) ?? 0) + 1);
+      if (r.isOverseas) osCountMap.set(r.teamId, (osCountMap.get(r.teamId) ?? 0) + 1);
+    }
+
+    const requiredBid =
+      state.currentBidderTeamId === null
+        ? player.basePriceLakhs
+        : state.currentBidLakhs + nextBidIncrementLakhs(state.currentBidLakhs);
+
     const activeHumans = allTeams.filter((t) => !t.isAi && !t.aiTakeoverActive);
-    const remainingHumans = activeHumans.filter(
-      (t) => !updatedPassed.includes(t.id) && t.id !== state.currentBidderTeamId,
-    );
-    if (remainingHumans.length === 0) {
-      shouldResolve = true;
+    const remainingEligibleHumans = activeHumans.filter((t) => {
+      if (updatedPassed.includes(t.id) || t.id === state.currentBidderTeamId) return false;
+      const sz = squadSizeMap.get(t.id) ?? 0;
+      const os = osCountMap.get(t.id) ?? 0;
+      if (sz >= tournament.maxSquadSize) return false;
+      if (player.isOverseas && os >= tournament.maxOverseas) return false;
+      if (t.purseRemainingLakhs < requiredBid) return false;
+      return true;
+    });
+
+    if (remainingEligibleHumans.length === 0) {
+      allActiveHumansPassed = true;
+      const leaderTeam = state.currentBidderTeamId
+        ? allTeams.find((t) => t.id === state.currentBidderTeamId)
+        : null;
+      humanLeads = Boolean(leaderTeam && !leaderTeam.isAi && !leaderTeam.aiTakeoverActive);
     }
   });
 
-  if (shouldResolve) {
-    await runAiBidsForCurrentLot(tournamentId, 4);
-    await resolveCurrentAuctionLot(tournamentId);
-  } else {
-    await runAiBidsForCurrentLot(tournamentId, 2);
-    broadcastRoom(`tournament:${tournamentId}`, 'auction_update', { tournamentId });
+  if (allActiveHumansPassed) {
+    if (!hasAiTeams) {
+      // Human-only tournament: skip immediately (unsold) if nobody bid, or sell to leading human
+      await resolveCurrentAuctionLot(tournamentId, { skipAiCheck: true });
+      return;
+    }
+
+    if (humanLeads) {
+      // A human holds the highest bid and all other active humans passed:
+      // Let AI place ONE counter-bid if it wants to beat them so the human can still respond;
+      // otherwise hammer SOLD immediately to the leading human!
+      const aiCounterBids = await runAiBidsForCurrentLot(tournamentId, 1);
+      if (aiCounterBids > 0) {
+        broadcastRoom(`tournament:${tournamentId}`, 'auction_update', { tournamentId });
+      } else {
+        await resolveCurrentAuctionLot(tournamentId, { skipAiCheck: true });
+      }
+      return;
+    }
+
+    // All active human owners passed and NO human leads:
+    // Let AI strategically compute max prices & decide winner based on squad/purse, or skip if no AI wants him!
+    await resolveAiBiddingWar(tournamentId);
+    await resolveCurrentAuctionLot(tournamentId, { skipAiCheck: true });
+    return;
   }
+
+  await runAiBidsForCurrentLot(tournamentId, 2);
+  broadcastRoom(`tournament:${tournamentId}`, 'auction_update', { tournamentId });
 }
 
 export interface ResolveLotOptions {
@@ -746,8 +1179,8 @@ export async function fastForwardAuctionAi(tournamentId: number, maxLots = 15): 
       .where(eq(auctionStates.tournamentId, tournamentId))
       .limit(1);
     if (!state || state.status !== 'active') break;
-    await runAiBidsForCurrentLot(tournamentId, 6);
-    await resolveCurrentAuctionLot(tournamentId);
+    await resolveAiBiddingWar(tournamentId);
+    await resolveCurrentAuctionLot(tournamentId, { skipAiCheck: true });
     processed++;
   }
   return processed;
@@ -763,9 +1196,14 @@ export async function completeAuctionAndScheduleLeague(tournamentId: number): Pr
     if (!tournament) return;
 
     const teams = await tx
-      .select()
+      .select({
+        team: tournamentTeams,
+        franchiseCode: franchises.code,
+      })
       .from(tournamentTeams)
+      .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
       .where(eq(tournamentTeams.tournamentId, tournamentId));
+    const participatingCodes = new Set(teams.map((t) => t.franchiseCode));
 
     const takenRows = await tx
       .select()
@@ -774,7 +1212,14 @@ export async function completeAuctionAndScheduleLeague(tournamentId: number): Pr
     const takenSet = new Set(takenRows.map((r) => r.playerId));
 
     const allPlayers = await tx.select().from(players);
-    const remainingPool = shuffleIds(allPlayers.filter((p) => !takenSet.has(p.id)).map((p) => p.id));
+    const eligiblePlayers = allPlayers.filter((p) => {
+      if (takenSet.has(p.id)) return false;
+      if (tournament.aiFillEmptyTeams === false) {
+        return Boolean(p.defaultFranchiseCode && participatingCodes.has(p.defaultFranchiseCode));
+      }
+      return true;
+    });
+    const remainingPool = shuffleIds(eligiblePlayers.map((p) => p.id));
     const playerById = new Map(allPlayers.map((p) => [p.id, p]));
 
     // Strategic emergency signing if any franchise is still short of minSquadSize (fills missing roles first)
@@ -783,7 +1228,7 @@ export async function completeAuctionAndScheduleLeague(tournamentId: number): Pr
       .map((id) => playerById.get(id))
       .filter((p): p is (typeof allPlayers)[number] => Boolean(p));
 
-    for (const team of teams) {
+    for (const { team } of teams) {
       const teamSquad = takenRows
         .filter((r) => r.teamId === team.id)
         .map((r) => playerById.get(r.playerId)!)

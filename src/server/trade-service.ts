@@ -18,6 +18,8 @@ export interface TradeWindowState {
   closedByHost: boolean;
   leagueMatchesStarted: boolean;
   startedMatchesCount: number;
+  playoffsStarted: boolean;
+  playoffMatchesCount: number;
 }
 
 export async function getTradeWindowState(tournamentId: number): Promise<TradeWindowState> {
@@ -37,11 +39,13 @@ export async function getTradeWindowState(tournamentId: number): Promise<TradeWi
       closedByHost: false,
       leagueMatchesStarted: false,
       startedMatchesCount: 0,
+      playoffsStarted: false,
+      playoffMatchesCount: 0,
     };
   }
 
   const startedRows = await db
-    .select({ id: matches.id })
+    .select({ id: matches.id, stage: matches.stage })
     .from(matches)
     .where(
       and(
@@ -49,51 +53,53 @@ export async function getTradeWindowState(tournamentId: number): Promise<TradeWi
         inArray(matches.status, ['toss', 'in_progress', 'completed']),
       ),
     );
-  const startedMatchesCount = startedRows.length;
+  const startedMatchesCount = startedRows.filter((m) => m.stage === 'league').length;
   const leagueMatchesStarted = startedMatchesCount > 0;
+  const playoffMatchesCount = startedRows.filter((m) => m.stage !== 'league').length;
+  const playoffsStarted =
+    t.status === 'playoffs' || t.status === 'completed' || playoffMatchesCount > 0;
 
-  if (t.status === 'playoffs' || t.status === 'completed') {
+  if (playoffsStarted) {
     return {
       open: false,
-      reason: 'Trade Window is CLOSED — player trading is locked once league play concludes.',
+      reason: 'Trade Window is CLOSED — automatically locked once playoff matches began.',
       closedByHost: t.tradeWindowClosedByHost,
       leagueMatchesStarted,
       startedMatchesCount,
+      playoffsStarted: true,
+      playoffMatchesCount,
     };
   }
   if (t.status !== 'league') {
     return {
       open: false,
-      reason: 'Trade Window opens right after the Mega Auction completes and stays open until the first league match starts.',
+      reason: 'Trade Window opens after squads are finalized and stays open until the creator closes it or playoffs begin.',
       closedByHost: t.tradeWindowClosedByHost,
       leagueMatchesStarted,
       startedMatchesCount,
-    };
-  }
-  if (leagueMatchesStarted) {
-    return {
-      open: false,
-      reason: `Trade Window is CLOSED — league matches have already started (${startedMatchesCount} started/completed).`,
-      closedByHost: t.tradeWindowClosedByHost,
-      leagueMatchesStarted: true,
-      startedMatchesCount,
+      playoffsStarted: false,
+      playoffMatchesCount: 0,
     };
   }
   if (t.tradeWindowClosedByHost) {
     return {
       open: false,
-      reason: 'Trade Window was closed by the tournament host.',
+      reason: 'Trade Window was closed by the tournament creator. It can be reopened anytime before playoffs start.',
       closedByHost: true,
-      leagueMatchesStarted: false,
-      startedMatchesCount: 0,
+      leagueMatchesStarted,
+      startedMatchesCount,
+      playoffsStarted: false,
+      playoffMatchesCount: 0,
     };
   }
   return {
     open: true,
-    reason: 'Pre-League Trade Window is OPEN — swap players with Human or AI franchises before the first league match starts.',
+    reason: 'Trade Window is OPEN — swap players with participating franchises until the creator closes trades or playoffs begin.',
     closedByHost: false,
-    leagueMatchesStarted: false,
-    startedMatchesCount: 0,
+    leagueMatchesStarted,
+    startedMatchesCount,
+    playoffsStarted: false,
+    playoffMatchesCount: 0,
   };
 }
 
@@ -104,12 +110,12 @@ export async function setTradeWindowClosedByHost(
   const [t] = await db.select().from(tournaments).where(eq(tournaments.id, tournamentId)).limit(1);
   if (!t) throw new Error('Tournament not found.');
   if (t.status !== 'league') {
-    throw new Error('The host can only manage the trade window after the Mega Auction and before league matches begin.');
+    throw new Error('The creator can only manage the trade window after squads are finalized and before playoffs begin.');
   }
 
   const current = await getTradeWindowState(tournamentId);
-  if (!closed && current.leagueMatchesStarted) {
-    throw new Error('Cannot reopen the trade window because league matches have already started.');
+  if (!closed && current.playoffsStarted) {
+    throw new Error('Cannot reopen the trade window because playoff matches have already started.');
   }
 
   await db
@@ -123,7 +129,7 @@ export async function setTradeWindowClosedByHost(
       .update(playerTrades)
       .set({
         status: 'cancelled',
-        message: 'Expired — host closed the pre-league trade window.',
+        message: 'Expired — tournament creator closed the trade window.',
         resolvedAt: new Date(),
       })
       .where(and(eq(playerTrades.tournamentId, tournamentId), eq(playerTrades.status, 'pending')));
@@ -241,8 +247,8 @@ export async function listPendingTradeNotificationsForUser(userId: number) {
     };
   };
 
-  const startedMatches = await db
-    .select({ tournamentId: matches.tournamentId })
+  const startedPlayoffMatches = await db
+    .select({ tournamentId: matches.tournamentId, stage: matches.stage })
     .from(matches)
     .where(
       and(
@@ -250,13 +256,15 @@ export async function listPendingTradeNotificationsForUser(userId: number) {
         inArray(matches.status, ['toss', 'in_progress', 'completed']),
       ),
     );
-  const startedTournamentSet = new Set(startedMatches.map((m) => m.tournamentId));
+  const playoffsStartedTournamentSet = new Set(
+    startedPlayoffMatches.filter((m) => m.stage !== 'league').map((m) => m.tournamentId),
+  );
 
   const incoming = allTradeRows
     .filter((r) => r.status === 'pending' && myTeamIds.includes(r.toTeamId))
     .filter((r) => {
       const t = myTeamMeta.get(r.toTeamId)?.tournament;
-      return Boolean(t && t.status === 'league' && !t.tradeWindowClosedByHost && !startedTournamentSet.has(t.id));
+      return Boolean(t && t.status === 'league' && !t.tradeWindowClosedByHost && !playoffsStartedTournamentSet.has(t.id));
     })
     .map(formatRow);
 
@@ -519,20 +527,19 @@ export async function respondToTrade(tradeId: number, actingTeamId: number, appr
     }
 
     if (t.tradeWindowClosedByHost) {
-      throw new Error('Trade window was closed by the tournament host.');
+      throw new Error('Trade window was closed by the tournament creator.');
     }
     const startedMatchRows = await tx
-      .select({ id: matches.id })
+      .select({ id: matches.id, stage: matches.stage })
       .from(matches)
       .where(
         and(
           eq(matches.tournamentId, t.id),
           inArray(matches.status, ['toss', 'in_progress', 'completed']),
         ),
-      )
-      .limit(1);
-    if (startedMatchRows.length > 0) {
-      throw new Error('Trade window is closed — league matches have already started.');
+      );
+    if (startedMatchRows.some((m) => m.stage !== 'league')) {
+      throw new Error('Trade window is closed — playoff matches have already started.');
     }
 
     const accepted = await executeTradeSwapTx(tx, trade, t);

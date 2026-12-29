@@ -37,12 +37,12 @@ export function ExplorePage({ onNavigate }: { onNavigate: (path: string) => void
         <div>
           <h1 className="text-2xl font-bold text-slate-100">Explore Public Tournaments</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Each tournament supports ten IPL franchises with up to ten human owners (unclaimed teams are managed by AI).
+            Join open Human-Only or AI-filled IPL seasons with auctions, live trades, and playoffs.
           </p>
         </div>
         <button
           onClick={() => (dbUser ? onNavigate('/create') : openAuthModal())}
-          className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap self-start"
+          className="w-full sm:w-auto px-4 py-3 sm:py-2 bg-[#0D6E4F] hover:bg-[#09573E] active:scale-[0.98] text-white text-sm font-semibold rounded-xl sm:rounded-lg transition-all whitespace-nowrap self-start"
         >
           Create Tournament
         </button>
@@ -53,7 +53,7 @@ export function ExplorePage({ onNavigate }: { onNavigate: (path: string) => void
           e.preventDefault();
           load(search);
         }}
-        className="flex items-center gap-2 max-w-md"
+        className="flex items-center gap-2 w-full sm:max-w-md"
       >
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -62,12 +62,12 @@ export function ExplorePage({ onNavigate }: { onNavigate: (path: string) => void
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search tournaments by name..."
-            className="w-full pl-9 pr-3 py-2 text-sm bg-[#142038] border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 focus:border-cyan-400"
+            className="w-full pl-9 pr-3 py-2.5 sm:py-2 text-sm bg-[#142038] border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 focus:border-cyan-400"
           />
         </div>
         <button
           type="submit"
-          className="px-4 py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-sm font-medium rounded-lg"
+          className="px-4 py-2.5 sm:py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-sm font-medium rounded-lg whitespace-nowrap"
         >
           Search
         </button>

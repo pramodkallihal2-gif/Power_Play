@@ -49,7 +49,24 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(input, { ...init, headers });
+  const method = (init.method ?? 'GET').toUpperCase();
+  const canRetry = method === 'GET' || method === 'HEAD';
+  const maxAttempts = canRetry ? 3 : 1;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fetch(input, { ...init, headers });
+    } catch (err) {
+      lastErr = err;
+      const isNetworkDrop = err instanceof TypeError;
+      if (!canRetry || !isNetworkDrop || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Network request failed.');
 }
 
 export async function apiJson<T = unknown>(input: string, init: RequestInit = {}): Promise<T> {

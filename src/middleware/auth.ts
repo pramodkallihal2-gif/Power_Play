@@ -40,10 +40,16 @@ export async function syncUserFromToken(decoded: DecodedIdToken): Promise<DbUser
       if (isInitialAdmin && row.role !== 'admin') {
         const updated = await db
           .update(users)
-          .set({ role: 'admin', updatedAt: new Date() })
+          .set({ role: 'admin', lastActiveAt: new Date(), updatedAt: new Date() })
           .where(eq(users.id, row.id))
           .returning();
         return updated[0];
+      }
+      if (!row.lastActiveAt || Date.now() - new Date(row.lastActiveAt).getTime() > 2 * 60 * 1000) {
+        await db
+          .update(users)
+          .set({ lastActiveAt: new Date() })
+          .where(eq(users.id, row.id));
       }
       return row;
     }

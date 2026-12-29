@@ -28,12 +28,18 @@
     color: #f1f5f9;
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: contain;
+    overflow-x: clip;
   }
 
-  /* Avoid Android Chrome scroll jank from fixed radial gradients */
+  /* Avoid Android Chrome scroll jank from fixed radial gradients and prevent input auto-zoom */
   @media (max-width: 1024px) {
     body {
       background-attachment: scroll;
+    }
+  }
+  @media (max-width: 640px) {
+    input, select, textarea {
+      font-size: 16px;
     }
   }
 

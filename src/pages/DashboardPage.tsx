@@ -99,40 +99,40 @@ export function DashboardPage({ onNavigate, onlyMine = false }: DashboardPagePro
     <div className="space-y-8">
       {/* Hero Banner */}
       {!onlyMine && (
-        <section className="relative rounded-xl overflow-hidden bg-[#111C33] border border-cyan-400/30 shadow-[0_14px_40px_-16px_rgba(34,211,238,0.28)] min-h-[260px] flex items-end">
+        <section className="relative rounded-2xl overflow-hidden bg-[#081526] border border-emerald-400/30 shadow-[0_18px_48px_-16px_rgba(16,185,129,0.28)] min-h-[270px] sm:min-h-[320px] flex items-end">
           <img
             src={HERO_IMG}
             alt="Floodlit cricket stadium at dusk"
             referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover object-center opacity-75"
+            className="absolute inset-0 w-full h-full object-cover object-center opacity-95"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0E1629] via-[#111C33]/65 to-transparent" />
-          <div className="relative z-10 w-full p-6 sm:p-8 lg:p-10 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+          <div className="absolute inset-0 bg-gradient-to-t from-[#06121f]/90 via-[#081d2c]/45 to-[#06121f]/20" />
+          <div className="relative z-10 w-full p-5 sm:p-8 lg:p-10 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-5 sm:gap-6 bg-gradient-to-t from-[#061422]/85 via-[#07201c]/35 to-transparent">
             <div className="max-w-2xl">
-              <p className="text-xs font-medium text-emerald-300 tracking-wide">
+              <p className="text-xs font-semibold text-emerald-300 tracking-wide drop-shadow">
                 Multiplayer IPL Franchise Simulator
               </p>
-              <h1 className="mt-2 text-3xl sm:text-4xl font-bold text-white leading-tight [text-wrap:balance]">
+              <h1 className="mt-1.5 text-2xl sm:text-4xl font-bold text-white leading-tight [text-wrap:balance] drop-shadow-md">
                 Draft your squad, command the auction, and win the playoffs.
               </h1>
-              <p className="mt-2.5 text-sm sm:text-base text-slate-300 max-w-xl">
-                Compete with up to ten human franchise owners across ten IPL teams with server-run Mega Auctions, Playing XI strategy, and live ball-by-ball cricket simulation.
+              <p className="mt-2 text-xs sm:text-base text-slate-200 max-w-xl drop-shadow">
+                Compete in Human-Only or AI-filled IPL leagues with block-wise Mega Auctions, strategic trades, live ball-by-ball simulation, and voice commentary.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3 shrink-0 w-full sm:w-auto">
               <button
                 onClick={() => (dbUser ? onNavigate('/create') : openAuthModal())}
-                className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#0D6E4F] hover:bg-[#11845F] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-3 sm:py-2.5 bg-[#0D6E4F] hover:bg-[#11845F] active:scale-[0.98] text-white text-xs sm:text-sm font-bold rounded-xl sm:rounded-lg transition-all whitespace-nowrap shadow-lg"
               >
-                <Plus className="w-4 h-4" />
-                Create Tournament
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Create League</span>
               </button>
               <button
                 onClick={() => onNavigate('/explore')}
-                className="inline-flex items-center gap-2 px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-3 sm:py-2.5 bg-slate-950/65 hover:bg-slate-900/80 active:scale-[0.98] backdrop-blur-sm text-white border border-white/25 text-xs sm:text-sm font-semibold rounded-xl sm:rounded-lg transition-all whitespace-nowrap"
               >
-                Explore Leagues
-                <ArrowRight className="w-4 h-4" />
+                <span>Explore</span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
             </div>
           </div>
@@ -168,17 +168,17 @@ export function DashboardPage({ onNavigate, onlyMine = false }: DashboardPagePro
           <p className="text-xs text-slate-400 mt-0.5">Enter your friend’s invite code (for example, PP-A1B2C3) to claim an available franchise.</p>
           {inviteError && <p className="text-xs text-red-400 mt-1.5">{inviteError}</p>}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
           <input
             type="text"
             value={inviteCode}
             onChange={(e) => setInviteCode(e.target.value)}
             placeholder="PP-XXXXXX"
-            className="w-40 px-3 py-2 text-sm font-mono uppercase border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 focus:border-cyan-400"
+            className="flex-1 sm:flex-none sm:w-44 px-3 py-2.5 sm:py-2 text-sm font-mono uppercase bg-[#0F192D] border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 focus:border-cyan-400"
           />
           <button
             onClick={handleCodeLookup}
-            className="px-4 py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
+            className="px-4 py-2.5 sm:py-2 bg-slate-700/90 hover:bg-slate-600 active:scale-[0.98] text-white text-sm font-semibold rounded-lg transition-all whitespace-nowrap"
           >
             Join League
           </button>
@@ -215,12 +215,12 @@ export function DashboardPage({ onNavigate, onlyMine = false }: DashboardPagePro
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h2 className="text-xl font-bold text-slate-100">My Tournaments</h2>
           {myTournaments.length > 0 && (
-            <div className="inline-flex items-center gap-1 p-1 bg-[#101A2E]/90 border border-cyan-500/20 rounded-lg self-start">
+            <div className="inline-flex items-center gap-1 p-1 bg-[#101A2E]/90 border border-cyan-500/20 rounded-lg self-start max-w-full overflow-x-auto no-scrollbar">
               {(['all', 'active', 'upcoming', 'completed'] as const).map((tab) => (
                 <button
                   key={tab}
                   onClick={() => setFilterTab(tab)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors capitalize whitespace-nowrap ${
+                  className={`px-3 py-2 sm:py-1.5 text-xs font-medium rounded-md transition-colors capitalize whitespace-nowrap shrink-0 ${
                     filterTab === tab ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/35' : 'text-slate-400 hover:text-white border border-transparent'
                   }`}
                 >

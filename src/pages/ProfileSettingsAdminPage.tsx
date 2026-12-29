@@ -364,7 +364,19 @@ export function StatisticsHubPage({ onNavigate }: { onNavigate: (path: string) =
 export function AdminPage() {
   const { dbUser } = useAuth();
   const [data, setData] = useState<{
-    users: Array<{ id: number; username: string; email: string; displayName: string; role: string }>;
+    users: Array<{
+      id: number;
+      username: string;
+      email: string;
+      displayName: string;
+      role: string;
+      totalPlaySeconds: number;
+      lastActiveAt: string | null;
+      createdAt: string;
+      online: boolean;
+      tournamentsJoined: number;
+      matchesPlayed: number;
+    }>;
     reports: Array<{ id: number; reason: string; status: string; createdAt: string }>;
     activeMatches: Array<{
       id: number;
@@ -402,8 +414,18 @@ export function AdminPage() {
       totalMatches: number;
       createdAt: string;
     }>;
-    counts: { tournaments: number; players: number; matches: number; activeMatches: number; onlineUsers: number };
+    counts: {
+      totalUsers: number;
+      tournaments: number;
+      players: number;
+      matches: number;
+      activeMatches: number;
+      onlineUsers: number;
+    };
   } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [userSearch, setUserSearch] = useState('');
   const [confirmTerminateId, setConfirmTerminateId] = useState<number | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [tickNow, setTickNow] = useState<number>(() => Date.now());
@@ -411,13 +433,18 @@ export function AdminPage() {
   const [adminMsg, setAdminMsg] = useState<string | null>(null);
 
   const load = () => {
+    setLoading(true);
     apiJson<NonNullable<typeof data>>('/api/admin/overview')
       .then((res) => {
         setData(res);
+        setLoadError(null);
         setLoadedAt(Date.now());
         setTickNow(Date.now());
       })
-      .catch(() => {});
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : 'Unable to load admin overview.');
+      })
+      .finally(() => setLoading(false));
   };
 
   useEffect(() => {
@@ -429,7 +456,7 @@ export function AdminPage() {
       clearInterval(pollId);
       clearInterval(tickId);
     };
-  }, [dbUser]);
+  }, [dbUser?.id, dbUser?.role]);
 
   const formatElapsed = (baseSeconds: number) => {
     const extra = Math.max(0, Math.floor((tickNow - loadedAt) / 1000));
@@ -439,6 +466,27 @@ export function AdminPage() {
     const secs = total % 60;
     const pad = (n: number) => String(n).padStart(2, '0');
     return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+  };
+
+  const formatPlayTime = (baseSeconds: number, isOnline: boolean) => {
+    const extra = isOnline ? Math.max(0, Math.floor((tickNow - loadedAt) / 1000)) : 0;
+    const total = Math.max(0, Math.floor(baseSeconds) + extra);
+    if (total < 60) return `${total}s`;
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hrs > 0) return `${hrs}h ${mins}m`;
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  };
+
+  const formatLastActive = (iso: string | null, isOnline: boolean) => {
+    if (isOnline) return 'Online now';
+    if (!iso) return '—';
+    const diffSec = Math.max(0, Math.floor((tickNow - new Date(iso).getTime()) / 1000));
+    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return new Date(iso).toLocaleDateString();
   };
 
   const handleTerminate = async (tournamentId: number, name: string) => {
@@ -527,20 +575,43 @@ export function AdminPage() {
         <div className="p-3.5 rounded-lg bg-slate-700/90 text-white text-xs font-medium">{adminMsg}</div>
       )}
 
+      {loadError && (
+        <div className="p-4 rounded-xl bg-red-500/12 border border-red-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-red-300">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={load}
+            className="px-3 py-1.5 rounded-lg bg-red-500/20 border border-red-400/50 text-red-100 font-semibold hover:bg-red-500/30"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!data && loading && !loadError && (
+        <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-8 text-center text-sm text-slate-400">
+          Loading registered users, play time, and live matches...
+        </div>
+      )}
+
       {data && (
         <>
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
+              <p className="text-xs text-slate-400">Registered Users</p>
+              <p className="text-2xl font-mono font-semibold tabular-nums text-cyan-300 mt-1">{data.counts.totalUsers ?? data.users.length}</p>
+            </div>
+            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
+              <p className="text-xs text-slate-400">Online Users Now</p>
+              <p className="text-2xl font-mono font-semibold tabular-nums text-emerald-400 mt-1">{data.counts.onlineUsers}</p>
+            </div>
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
               <p className="text-xs text-slate-400">Active Matches</p>
-              <p className="text-2xl font-mono font-semibold tabular-nums text-emerald-400 mt-1">{data.counts.activeMatches}</p>
+              <p className="text-2xl font-mono font-semibold tabular-nums text-amber-300 mt-1">{data.counts.activeMatches}</p>
             </div>
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
               <p className="text-xs text-slate-400">Running Tournaments</p>
               <p className="text-2xl font-mono font-semibold tabular-nums mt-1">{data.runningTournaments.length}</p>
-            </div>
-            <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
-              <p className="text-xs text-slate-400">Online Users Now</p>
-              <p className="text-2xl font-mono font-semibold tabular-nums mt-1">{data.counts.onlineUsers}</p>
             </div>
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
               <p className="text-xs text-slate-400">Catalog Players</p>
@@ -549,6 +620,98 @@ export function AdminPage() {
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
               <p className="text-xs text-slate-400">Total Matches</p>
               <p className="text-2xl font-mono font-semibold tabular-nums mt-1">{data.counts.matches}</p>
+            </div>
+          </div>
+
+          {/* Registered Users & Play Time */}
+          <div className="bg-[#142038] border border-cyan-500/30 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-bold text-sm text-slate-100">
+                  Registered Users &amp; Play Time ({data.users.length})
+                </h2>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Live session time ticks automatically for online users; auto-refreshes every 15s.
+                </p>
+              </div>
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search username, name or email..."
+                className="px-3 py-1.5 text-xs bg-[#0F192D] border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-cyan-400/35 w-full sm:w-64"
+              />
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                  <tr>
+                    <th className="py-2.5 px-4">User</th>
+                    <th className="py-2.5 px-3">Email</th>
+                    <th className="py-2.5 px-3">Role</th>
+                    <th className="py-2.5 px-3 text-right">Play Time</th>
+                    <th className="py-2.5 px-3">Last Active</th>
+                    <th className="py-2.5 px-3 text-right">Leagues</th>
+                    <th className="py-2.5 px-3 text-right">Matches</th>
+                    <th className="py-2.5 px-4 text-right">Joined</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-cyan-500/15">
+                  {(() => {
+                    const q = userSearch.trim().toLowerCase();
+                    const filtered = q
+                      ? data.users.filter(
+                          (u) =>
+                            u.username.toLowerCase().includes(q) ||
+                            u.displayName.toLowerCase().includes(q) ||
+                            u.email.toLowerCase().includes(q),
+                        )
+                      : data.users;
+                    if (filtered.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={8} className="py-6 text-center text-xs text-slate-400">
+                            No registered users match your search.
+                          </td>
+                        </tr>
+                      );
+                    }
+                    return filtered.map((u) => (
+                      <tr key={u.id} className={u.online ? 'bg-emerald-500/5' : ''}>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                                u.online ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-slate-600'
+                              }`}
+                              title={u.online ? 'Online' : 'Offline'}
+                            />
+                            <div>
+                              <p className="font-medium text-slate-100 text-xs">{u.displayName}</p>
+                              <p className="font-mono text-[11px] text-cyan-300">@{u.username}</p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-300 whitespace-nowrap">{u.email}</td>
+                        <td className="py-2.5 px-3 text-xs font-mono text-slate-300 uppercase whitespace-nowrap">{u.role}</td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs font-bold tabular-nums text-emerald-300 whitespace-nowrap">
+                          {formatPlayTime(u.totalPlaySeconds ?? 0, u.online)}
+                        </td>
+                        <td className="py-2.5 px-3 text-xs whitespace-nowrap">
+                          <span className={u.online ? 'text-emerald-300 font-semibold' : 'text-slate-400'}>
+                            {formatLastActive(u.lastActiveAt, u.online)}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-slate-200">{u.tournamentsJoined ?? 0}</td>
+                        <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-slate-200">{u.matchesPlayed ?? 0}</td>
+                        <td className="py-2.5 px-4 text-right font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                          {u.createdAt ? new Date(u.createdAt).toLocaleDateString() : '—'}
+                        </td>
+                      </tr>
+                    ));
+                  })()}
+                </tbody>
+              </table>
             </div>
           </div>
 
@@ -686,32 +849,6 @@ export function AdminPage() {
                 </table>
               </div>
             )}
-          </div>
-
-          <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-cyan-500/20 font-semibold text-sm">Registered Users</div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
-                  <tr>
-                    <th className="py-2.5 px-4">Username</th>
-                    <th className="py-2.5 px-4">Name</th>
-                    <th className="py-2.5 px-4">Email</th>
-                    <th className="py-2.5 px-4">Role</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-cyan-500/15">
-                  {data.users.map((u) => (
-                    <tr key={u.id}>
-                      <td className="py-2.5 px-4 font-mono text-xs font-semibold text-slate-100">@{u.username}</td>
-                      <td className="py-2.5 px-4 font-medium text-slate-100">{u.displayName}</td>
-                      <td className="py-2.5 px-4 text-slate-400">{u.email}</td>
-                      <td className="py-2.5 px-4 text-xs font-mono text-slate-300">{u.role}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           </div>
 
           <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">

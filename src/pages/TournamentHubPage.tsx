@@ -781,17 +781,23 @@ export function TournamentHubPage({
       {tab === 'matches' && (
         <div className="space-y-3">
           {tournament.status === 'league' &&
-            !tournament.tradeWindowClosedByHost &&
-            matches.length > 0 &&
-            !matches.some((m) => m.status === 'toss' || m.status === 'in_progress' || m.status === 'completed') && (
-              <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-200">
+            !matches.some((m) => m.stage !== 'league' && (m.status === 'toss' || m.status === 'in_progress' || m.status === 'completed')) && (
+              <div
+                className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                  tournament.tradeWindowClosedByHost
+                    ? 'bg-[#0F192D]/85 border-cyan-500/20 text-slate-300'
+                    : 'bg-emerald-500/10 border-emerald-400/35 text-emerald-200'
+                }`}
+              >
                 <span>
-                  Pre-League Trade Window is still open — it locks automatically as soon as the first league match starts.
+                  {tournament.tradeWindowClosedByHost
+                    ? 'Trade Window was closed by the creator. It can be reopened anytime before playoffs begin.'
+                    : 'Trade Window is open — creator can close it anytime before playoffs, and it closes automatically once playoffs begin.'}
                 </span>
                 <button
                   type="button"
                   onClick={() => setTab('trades')}
-                  className="px-3 py-1.5 rounded-lg bg-[#142038] border border-emerald-400/45 hover:bg-emerald-500/20 font-semibold whitespace-nowrap"
+                  className="px-3 py-1.5 rounded-lg bg-[#142038] border border-emerald-400/45 hover:bg-emerald-500/20 font-semibold whitespace-nowrap text-emerald-100"
                 >
                   Open Trades {isCreator ? '/ Manage Window' : ''}
                 </button>

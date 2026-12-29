@@ -198,23 +198,28 @@ export function MatchRoomPage({
   const prevStatusRef = useRef<string | null>(null);
   useEffect(() => {
     const curStatus = data?.match.status ?? null;
+    let soundTimer: number | null = null;
     if (prevStatusRef.current && prevStatusRef.current !== 'completed' && curStatus === 'completed' && data) {
       const myTeamIdLocal = data.myTeamId;
       const winId = data.match.winnerTeamId;
-      if (myTeamIdLocal && winId) {
-        if (winId === myTeamIdLocal) {
-          playNotifySound('victory_anthem');
-        } else {
-          playNotifySound('defeat_sting');
-        }
-      } else {
-        playNotifySound('victory_anthem');
-      }
+      const soundKind =
+        myTeamIdLocal && winId
+          ? winId === myTeamIdLocal
+            ? 'victory_anthem'
+            : 'defeat_sting'
+          : 'victory_anthem';
+      const delayMs = voiceEnabled ? 1100 : 0;
+      soundTimer = window.setTimeout(() => {
+        playNotifySound(soundKind);
+      }, delayMs);
     }
     prevStatusRef.current = curStatus;
-  }, [data]);
+    return () => {
+      if (soundTimer !== null) window.clearTimeout(soundTimer);
+    };
+  }, [data, voiceEnabled]);
 
-  // Speak ONLY the latest live ball result loudly in a female voice
+  // Speak ONLY the latest live ball result loudly in a female voice (same for AI and Human-Only matches)
   useEffect(() => {
     if (!data) return;
     const latest = data.deliveries?.[0];
@@ -225,8 +230,11 @@ export function MatchRoomPage({
     }
     if (!latest) return;
     if (latest.sequenceNumber > lastSpokenSeqRef.current) {
+      const delta = latest.sequenceNumber - lastSpokenSeqRef.current;
       lastSpokenSeqRef.current = latest.sequenceNumber;
-      if (voiceEnabled && data.match.status === 'in_progress') {
+      const shouldSpeakLiveBall =
+        data.match.status === 'in_progress' || (data.match.status === 'completed' && delta <= 2);
+      if (voiceEnabled && shouldSpeakLiveBall) {
         speakBallDelivery(latest);
       }
     }

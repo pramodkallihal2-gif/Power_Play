@@ -1,8 +1,19 @@
 import crypto from 'crypto';
 import { db } from '../db/index.ts';
-import { matches, tournamentTeams, franchises, tournaments } from '../db/schema.ts';
+import { matches, playerTrades, tournamentTeams, franchises, tournaments } from '../db/schema.ts';
 import { VENUE_CONDITIONS } from '../data/ipl-seed.ts';
 import { eq, and, asc } from 'drizzle-orm';
+
+async function closeTradesForPlayoffs(tournamentId: number, reason: string): Promise<void> {
+  await db
+    .update(playerTrades)
+    .set({
+      status: 'cancelled',
+      message: reason,
+      resolvedAt: new Date(),
+    })
+    .where(and(eq(playerTrades.tournamentId, tournamentId), eq(playerTrades.status, 'pending')));
+}
 
 export async function generateLeagueFixtures(tournamentId: number): Promise<number> {
   const existing = await db
@@ -124,10 +135,12 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
       .update(tournaments)
       .set({
         status: 'completed',
+        tradeWindowClosedByHost: true,
         championTeamId: finalMatch.winnerTeamId,
         updatedAt: new Date(),
       })
       .where(and(eq(tournaments.id, tournamentId)));
+    await closeTradesForPlayoffs(tournamentId, 'Expired — trade window closed automatically after playoffs.');
     return 'tournament_completed';
   }
 
@@ -153,8 +166,9 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
       });
       await db
         .update(tournaments)
-        .set({ status: 'playoffs', updatedAt: new Date() })
+        .set({ status: 'playoffs', tradeWindowClosedByHost: true, updatedAt: new Date() })
         .where(eq(tournaments.id, tournamentId));
+      await closeTradesForPlayoffs(tournamentId, 'Expired — trade window closed automatically for playoffs.');
       return 'final_created';
     }
     return null;
@@ -180,8 +194,9 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
       });
       await db
         .update(tournaments)
-        .set({ status: 'playoffs', updatedAt: new Date() })
+        .set({ status: 'playoffs', tradeWindowClosedByHost: true, updatedAt: new Date() })
         .where(eq(tournaments.id, tournamentId));
+      await closeTradesForPlayoffs(tournamentId, 'Expired — trade window closed automatically for playoffs.');
       return 'playoffs_created';
     }
     if (elim.status === 'completed' && !finalMatch && elim.winnerTeamId) {
@@ -244,8 +259,9 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
     await db.insert(matches).values(toInsert);
     await db
       .update(tournaments)
-      .set({ status: 'playoffs', updatedAt: new Date() })
+      .set({ status: 'playoffs', tradeWindowClosedByHost: true, updatedAt: new Date() })
       .where(eq(tournaments.id, tournamentId));
+    await closeTradesForPlayoffs(tournamentId, 'Expired — trade window closed automatically for playoffs.');
     return 'playoffs_created';
   }
 

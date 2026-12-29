@@ -30,7 +30,7 @@ export function TradesPanel({ tournament, teams, squads, myTeam, isHost = false,
     ? tradeWindow.open
     : tournament.status === 'league' && !tournament.tradeWindowClosedByHost;
   const canHostToggleWindow =
-    isHost && tournament.status === 'league' && !(tradeWindow?.leagueMatchesStarted ?? false);
+    isHost && tournament.status === 'league' && !(tradeWindow?.playoffsStarted ?? false);
   const teamMap = new Map(teams.map((t) => [t.team.id, t]));
   const otherTeams = teams.filter((t) => t.team.id !== myTeam?.id);
 
@@ -161,7 +161,7 @@ export function TradesPanel({ tournament, teams, squads, myTeam, isHost = false,
         body: JSON.stringify({ closed }),
       });
       setTradeWindow(res.tradeWindow);
-      setNotice(closed ? 'Pre-league trade window closed. Pending offers expired.' : 'Pre-league trade window reopened.');
+      setNotice(closed ? 'Trade window closed by creator. Pending offers expired.' : 'Trade window reopened — active until creator closes it or playoffs begin.');
       loadTrades();
       onUpdated();
     } catch (err) {
@@ -191,7 +191,7 @@ export function TradesPanel({ tournament, teams, squads, myTeam, isHost = false,
             {tradeWindow
               ? tradeWindow.reason
               : isLeagueOpen
-                ? 'Pre-League Trade Window is OPEN — swap players before the first league match starts.'
+                ? 'Trade Window is OPEN — swap players until the creator closes trades or playoffs begin.'
                 : 'Trade Window is CLOSED.'}
           </span>
         </div>

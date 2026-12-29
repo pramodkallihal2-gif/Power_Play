@@ -7,6 +7,8 @@ export interface DbUser {
   avatarUrl: string | null;
   bio: string;
   role: string;
+  totalPlaySeconds?: number;
+  lastActiveAt?: string;
 }
 
 export interface Franchise {
@@ -79,6 +81,8 @@ export interface TradeWindowState {
   closedByHost: boolean;
   leagueMatchesStarted: boolean;
   startedMatchesCount: number;
+  playoffsStarted?: boolean;
+  playoffMatchesCount?: number;
 }
 
 export interface TournamentDeleteRequest {
@@ -262,6 +266,8 @@ export interface AuctionSnapshot {
   currentPlayer: Player | null;
   currentBlock?: string | null;
   blockSummary?: Array<{ name: string; count: number }>;
+  poolScope?: 'human_only_released' | 'full_pool';
+  participatingFranchiseCodes?: string[];
   recentBids: Array<{
     id: number;
     playerId: number;
@@ -272,11 +278,30 @@ export interface AuctionSnapshot {
     playerName: string;
     createdAt: string;
   }>;
+  currentLotContenders?: Array<{
+    teamId: number;
+    highestBidLakhs: number;
+    bidCount: number;
+    lastEvent: string;
+    isLeading: boolean;
+    hasPassed: boolean;
+  }>;
+  currentLotBids?: Array<{
+    id: number;
+    teamId: number;
+    bidLakhs: number;
+    eventType: string;
+    createdAt: string;
+  }>;
   squadCounts: Array<{
     teamId: number;
     count: number;
     overseasCount: number;
     keepersCount: number;
+    battersCount?: number;
+    pacersCount?: number;
+    spinnersCount?: number;
+    allRoundersCount?: number;
   }>;
   nextBidLakhs: number;
   totalInPool: number;
@@ -290,6 +315,8 @@ export interface AuctionSnapshot {
     round: number;
     player: Player;
     createdAt: string;
+    contenderTeamIds?: number[];
+    contenderCount?: number;
   }>;
 }
 
