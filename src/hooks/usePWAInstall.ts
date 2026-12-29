@@ -5,15 +5,19 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const INSTALLED_STORAGE_KEY = 'powerplay_app_installed';
+// Module-level singleton capture so beforeinstallprompt is NEVER missed if it fires
+// before React mounts PWAInstallButton (and stays synced across sidebar + header buttons).
+let cachedPrompt: BeforeInstallPromptEvent | null = null;
+let installedInSession = false;
+const listeners = new Set<() => void>();
+
+function notifyListeners() {
+  for (const fn of listeners) fn();
+}
 
 function detectStandalone(): boolean {
   if (typeof window === 'undefined') return false;
-  try {
-    if (window.localStorage.getItem(INSTALLED_STORAGE_KEY) === '1') return true;
-  } catch {
-    // ignore storage errors
-  }
+  if (installedInSession) return true;
   const nav = window.navigator as unknown as { standalone?: boolean };
   if (nav.standalone === true) return true;
   if (document.referrer?.startsWith('android-app://')) return true;
@@ -33,84 +37,77 @@ function detectStandalone(): boolean {
   });
 }
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    cachedPrompt = e as BeforeInstallPromptEvent;
+    installedInSession = false;
+    notifyListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    installedInSession = true;
+    cachedPrompt = null;
+    notifyListeners();
+  });
+}
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(() => cachedPrompt);
   const [isInstalled, setIsInstalled] = useState<boolean>(() => detectStandalone());
   const [isIOS, setIsIOS] = useState(false);
+  const [isAndroid, setIsAndroid] = useState(false);
 
   useEffect(() => {
-    const syncInstalled = () => {
-      const standalone = detectStandalone();
-      if (standalone) {
-        try {
-          window.localStorage.setItem(INSTALLED_STORAGE_KEY, '1');
-        } catch {
-          // ignore
-        }
-        setIsInstalled(true);
-      }
+    const sync = () => {
+      setDeferredPrompt(cachedPrompt);
+      setIsInstalled(detectStandalone());
     };
-    syncInstalled();
+    listeners.add(sync);
+    sync();
 
     const ua = window.navigator.userAgent.toLowerCase();
     setIsIOS(/iphone|ipad|ipod/.test(ua));
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      // If browser explicitly offers install prompt, user hasn't installed in this profile yet
-      try {
-        window.localStorage.removeItem(INSTALLED_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
-      setIsInstalled(false);
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-    const handleAppInstalled = () => {
-      try {
-        window.localStorage.setItem(INSTALLED_STORAGE_KEY, '1');
-      } catch {
-        // ignore
-      }
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
+    setIsAndroid(/android/.test(ua));
 
     const standaloneMq = window.matchMedia?.('(display-mode: standalone)');
     const wcoMq = window.matchMedia?.('(display-mode: window-controls-overlay)');
-    standaloneMq?.addEventListener?.('change', syncInstalled);
-    wcoMq?.addEventListener?.('change', syncInstalled);
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
+    standaloneMq?.addEventListener?.('change', sync);
+    wcoMq?.addEventListener?.('change', sync);
+
     return () => {
-      standaloneMq?.removeEventListener?.('change', syncInstalled);
-      wcoMq?.removeEventListener?.('change', syncInstalled);
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      listeners.delete(sync);
+      standaloneMq?.removeEventListener?.('change', sync);
+      wcoMq?.removeEventListener?.('change', sync);
     };
   }, []);
 
   const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      try {
-        window.localStorage.setItem(INSTALLED_STORAGE_KEY, '1');
-      } catch {
-        // ignore
+    const promptEvent = cachedPrompt ?? deferredPrompt;
+    if (!promptEvent) return false;
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      if (outcome === 'accepted') {
+        installedInSession = true;
+        cachedPrompt = null;
+        notifyListeners();
+        return true;
       }
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
+      // Browser consumes the prompt after one call; wait for a fresh event if dismissed
+      cachedPrompt = null;
+      notifyListeners();
+      return false;
+    } catch {
+      return false;
     }
-    return false;
   }, [deferredPrompt]);
 
   return {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
     isIOS,
+    isAndroid,
     install,
   };
 }

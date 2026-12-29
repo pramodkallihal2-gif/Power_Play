@@ -213,7 +213,7 @@ export function AuctionPanel({
         />
         <div className="absolute inset-0 bg-gradient-to-r from-[#111C33] via-[#111C33]/90 to-[#111C33]/65" />
 
-        <div className="relative z-10 p-6 sm:p-8">
+        <div className="relative z-10 p-4 sm:p-8">
           <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-white/10">
             <div className="flex flex-wrap items-center gap-2 text-xs text-amber-300 font-medium">
               <Gavel className="w-4 h-4 shrink-0" />
@@ -344,18 +344,18 @@ export function AuctionPanel({
             </div>
           )}
 
-          {/* Action Bar: Exactly Bid / Pass / View Squad */}
+          {/* Action Bar: Exactly Bid / Pass / View Squad (Android thumb-friendly) */}
           {myTeam && currentPlayer && (
-            <div className="mt-6 pt-5 border-t border-white/10 flex flex-wrap items-center justify-between gap-4">
+            <div className="mt-5 pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="text-xs text-slate-300 font-mono tabular-nums">
                 {myTeam.franchise.code} Purse: <strong className="text-white">{formatCurrencyLakhs(myTeam.team.purseRemainingLakhs)}</strong> · Squad: <strong className="text-white">{mySquadCount}/{tournament.maxSquadSize}</strong> · OS: <strong className="text-white">{myOverseasCount}/{tournament.maxOverseas}</strong>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 w-full sm:w-auto">
                 <button
                   disabled={busy || !canBid}
                   onClick={() => act(`/api/tournaments/${tournament.id}/auction/bid`, { amountLakhs: nextBidLakhs })}
-                  className="px-5 py-2.5 bg-[#0D6E4F] hover:bg-[#11845F] text-white text-sm font-semibold rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
+                  className="col-span-2 sm:col-span-1 px-5 py-3 sm:py-2.5 bg-[#0D6E4F] hover:bg-[#11845F] active:scale-[0.98] text-white text-sm font-bold rounded-xl sm:rounded-lg transition-all disabled:opacity-40 whitespace-nowrap"
                 >
                   {isLeading
                     ? 'Highest Bidder'
@@ -366,13 +366,13 @@ export function AuctionPanel({
                 <button
                   disabled={busy || hasPassed || isLeading}
                   onClick={() => act(`/api/tournaments/${tournament.id}/auction/pass`)}
-                  className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-semibold rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
+                  className="px-4 py-3 sm:py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-semibold rounded-xl sm:rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
                 >
                   Pass
                 </button>
                 <button
                   onClick={onViewSquad}
-                  className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-medium rounded-lg transition-colors whitespace-nowrap"
+                  className="px-4 py-3 sm:py-2.5 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-medium rounded-xl sm:rounded-lg transition-colors whitespace-nowrap"
                 >
                   View Squad
                 </button>

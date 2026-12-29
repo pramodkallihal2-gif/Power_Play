@@ -66,6 +66,7 @@ export interface Tournament {
   matchesPerOpponent: number;
   oversPerInnings: number;
   impactPlayerEnabled: boolean;
+  aiFillEmptyTeams?: boolean;
   tradeWindowClosedByHost?: boolean;
   championTeamId: number | null;
   deleteRequest?: TournamentDeleteRequest | null;

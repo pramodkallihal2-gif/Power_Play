@@ -173,30 +173,29 @@ export function Layout({ currentPath, onNavigate, breadcrumb, primaryAction, chi
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-[#101A2E]/82 backdrop-blur-xl border-b border-cyan-500/20 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="h-14 lg:h-16 safe-top bg-[#101A2E]/90 backdrop-blur-xl border-b border-cyan-500/20 px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 -ml-2 text-slate-300 hover:text-white rounded-lg"
+              className="lg:hidden p-2 -ml-1.5 text-slate-300 hover:text-white rounded-lg active:bg-white/10"
               aria-label="Open navigation menu"
             >
               <Menu className="w-5 h-5" />
             </button>
+            <img src="/icon.svg" alt="" className="lg:hidden w-6 h-6 rounded shrink-0" />
             <div className="text-sm font-medium text-slate-400 truncate">
               <span className="text-white font-semibold">{breadcrumb}</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="hidden sm:block">
-              <PWAInstallButton compact />
-            </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
             <TradeNotificationCenter onNavigate={onNavigate} />
-            {primaryAction}
+            <div className="hidden sm:flex items-center gap-2">{primaryAction}</div>
             {!dbUser && !primaryAction && (
               <button
                 onClick={openAuthModal}
-                className="px-4 py-2 bg-[#0D6E4F] hover:bg-emerald-500 hover:text-slate-950 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="px-3 sm:px-4 py-1.5 sm:py-2 bg-[#0D6E4F] hover:bg-emerald-500 hover:text-slate-950 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 Sign In
               </button>
@@ -204,10 +203,55 @@ export function Layout({ currentPath, onNavigate, breadcrumb, primaryAction, chi
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto">
+        <main className="flex-1 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto">
           {children}
         </main>
       </div>
+
+      {/* Android-first Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0F192D]/95 backdrop-blur-xl border-t border-cyan-500/25 safe-bottom shadow-[0_-10px_30px_rgba(0,0,0,0.45)]"
+      >
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto px-1">
+          {[
+            { path: '/', label: 'Home', icon: LayoutDashboard },
+            { path: '/my-tournaments', label: 'Leagues', icon: Trophy },
+            { path: '/create', label: 'Create', icon: PlusCircle, accent: true },
+            { path: '/players', label: 'Players', icon: Users },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = isActive(item.path);
+            return (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => handleNav(item.path)}
+                className={`flex flex-col items-center justify-center gap-1 rounded-xl mx-0.5 my-1 transition-colors active:scale-95 ${
+                  item.accent
+                    ? active
+                      ? 'bg-gradient-to-t from-cyan-500/30 to-emerald-500/25 text-cyan-200 border border-cyan-400/45'
+                      : 'text-emerald-300'
+                    : active
+                      ? 'bg-cyan-500/18 text-cyan-200'
+                      : 'text-slate-400 active:bg-white/5'
+                }`}
+              >
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="text-[10px] font-semibold leading-none">{item.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileOpen(true)}
+            className="flex flex-col items-center justify-center gap-1 rounded-xl mx-0.5 my-1 text-slate-400 active:bg-white/5 active:scale-95 transition-colors"
+          >
+            <Menu className="w-5 h-5 shrink-0" />
+            <span className="text-[10px] font-semibold leading-none">More</span>
+          </button>
+        </div>
+      </nav>
     </div>
   );
 }

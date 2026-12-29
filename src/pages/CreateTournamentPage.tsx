@@ -25,6 +25,7 @@ export function CreateTournamentPage({ onNavigate }: { onNavigate: (path: string
   const [maxSquadSize, setMaxSquadSize] = useState(25);
   const [maxOverseas, setMaxOverseas] = useState(8);
   const [impactPlayerEnabled, setImpactPlayerEnabled] = useState(true);
+  const [aiFillEmptyTeams, setAiFillEmptyTeams] = useState(true);
   const [retentionSlabs, setRetentionSlabs] = useState('1800, 1400, 1100, 800');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +88,7 @@ export function CreateTournamentPage({ onNavigate }: { onNavigate: (path: string
           maxSquadSize,
           maxOverseas,
           impactPlayerEnabled,
+          aiFillEmptyTeams,
         }),
       });
       setCreatedTournament(res.tournament);
@@ -160,7 +162,7 @@ export function CreateTournamentPage({ onNavigate }: { onNavigate: (path: string
       <div>
         <h1 className="text-2xl font-bold text-slate-100">Create Tournament</h1>
         <p className="text-sm text-slate-400 mt-1">
-          Every tournament features all ten IPL franchises, up to ten human owners (remaining teams managed by AI), and independent squads, auctions, and statistics.
+          Choose whether AI takes over unclaimed franchises or only human-owned teams compete across the league and playoffs.
         </p>
       </div>
 
@@ -242,6 +244,50 @@ export function CreateTournamentPage({ onNavigate }: { onNavigate: (path: string
               <option value="mega_auction">Retention + Randomized Mega Auction</option>
               <option value="official_squads">Official Season Squads</option>
             </select>
+          </div>
+        </div>
+
+        {/* Team Control Mode: AI Takeover vs Human-Only Teams */}
+        <div className="pt-4 border-t border-cyan-500/20 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Unclaimed Team Handling</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Choose whether AI fills empty franchise slots or only human-owned teams play the league and playoffs.
+            </p>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setAiFillEmptyTeams(true)}
+              className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                aiFillEmptyTeams
+                  ? 'border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50'
+                  : 'border-slate-700 bg-[#0F192D] hover:border-slate-500'
+              }`}
+            >
+              <p className={`text-sm font-bold ${aiFillEmptyTeams ? 'text-cyan-200' : 'text-slate-200'}`}>
+                AI Takeover Empty Teams
+              </p>
+              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                All 10 IPL franchises compete. Any unclaimed slots are managed by strategic AI in auctions, trades, league, and playoffs.
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAiFillEmptyTeams(false)}
+              className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                !aiFillEmptyTeams
+                  ? 'border-emerald-400 bg-emerald-500/15 ring-1 ring-emerald-400/50'
+                  : 'border-slate-700 bg-[#0F192D] hover:border-slate-500'
+              }`}
+            >
+              <p className={`text-sm font-bold ${!aiFillEmptyTeams ? 'text-emerald-200' : 'text-slate-200'}`}>
+                Human-Only Teams
+              </p>
+              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                Only teams claimed by human players enter the league &amp; playoffs (no AI-owned teams). AI is still used for match simulation math, auto-fielding, and optional auto-takeover.
+              </p>
+            </button>
           </div>
         </div>
       </section>

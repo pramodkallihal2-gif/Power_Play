@@ -362,6 +362,7 @@ app.post('/api/tournaments', requireAuth, async (req: AuthRequest, res) => {
       matchesPerOpponent: z.union([z.literal(1), z.literal(2)]).default(1),
       oversPerInnings: z.union([z.literal(5), z.literal(10), z.literal(20)]).default(20),
       impactPlayerEnabled: z.boolean().default(true),
+      aiFillEmptyTeams: z.boolean().default(true),
     });
 
     const parsed = schema.safeParse(req.body);
@@ -412,6 +413,7 @@ app.post('/api/tournaments', requireAuth, async (req: AuthRequest, res) => {
           matchesPerOpponent: d.matchesPerOpponent,
           oversPerInnings: d.oversPerInnings,
           impactPlayerEnabled: d.impactPlayerEnabled,
+          aiFillEmptyTeams: d.aiFillEmptyTeams,
         })
         .returning();
 
@@ -846,11 +848,25 @@ app.post('/api/tournaments/:id/close-registration', requireAuth, async (req: Aut
         throw new Error('Registration is already closed.');
       }
 
-      // Lock unclaimed franchises as AI controllers
-      await tx
-        .update(tournamentTeams)
-        .set({ isAi: true, ownerUserId: null })
-        .where(and(eq(tournamentTeams.tournamentId, tid), sql`${tournamentTeams.ownerUserId} IS NULL`));
+      if (t.aiFillEmptyTeams === false) {
+        // Human-Only mode: drop all unclaimed franchises so AI does NOT own or handle any team
+        const humanTeams = await tx
+          .select({ id: tournamentTeams.id })
+          .from(tournamentTeams)
+          .where(and(eq(tournamentTeams.tournamentId, tid), sql`${tournamentTeams.ownerUserId} IS NOT NULL`));
+        if (humanTeams.length < 2) {
+          throw new Error('Human-Only mode requires at least 2 human-owned franchises before closing registration.');
+        }
+        await tx
+          .delete(tournamentTeams)
+          .where(and(eq(tournamentTeams.tournamentId, tid), sql`${tournamentTeams.ownerUserId} IS NULL`));
+      } else {
+        // Lock unclaimed franchises as AI controllers
+        await tx
+          .update(tournamentTeams)
+          .set({ isAi: true, ownerUserId: null })
+          .where(and(eq(tournamentTeams.tournamentId, tid), sql`${tournamentTeams.ownerUserId} IS NULL`));
+      }
 
       await tx
         .update(tournaments)

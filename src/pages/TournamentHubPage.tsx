@@ -367,7 +367,7 @@ export function TournamentHubPage({
   return (
     <div className="space-y-6">
       {/* Tournament Header */}
-      <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-6 space-y-4">
+      <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
@@ -560,16 +560,22 @@ export function TournamentHubPage({
         {isCreator && tournament.status === 'registration' && (
           <div className="pt-4 border-t border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-400">
-              {availableHumanSlots > 0
-                ? `Up to ${availableHumanSlots} more human friend(s) can join. Close registration whenever ready to lock remaining teams as AI.`
-                : 'All ten franchises are claimed by human owners. Close registration to begin the tournament.'}
+              {tournament.aiFillEmptyTeams === false
+                ? humanCount < 2
+                  ? 'Human-Only mode: at least 2 human owners must claim a franchise before closing registration. Unclaimed teams will be excluded (no AI teams).'
+                  : `${humanCount} human team(s) claimed. Closing registration starts the tournament with ONLY these human teams — no AI teams will be added.`
+                : availableHumanSlots > 0
+                  ? `Up to ${availableHumanSlots} more human friend(s) can join. Close registration whenever ready to lock remaining teams as AI.`
+                  : 'All ten franchises are claimed by human owners. Close registration to begin the tournament.'}
             </p>
             <button
-              disabled={busy}
+              disabled={busy || (tournament.aiFillEmptyTeams === false && humanCount < 2)}
               onClick={handleCloseRegistration}
-              className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg whitespace-nowrap"
+              className="px-4 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg whitespace-nowrap disabled:opacity-40"
             >
-              Close Registration & Allocate AI
+              {tournament.aiFillEmptyTeams === false
+                ? 'Close Registration (Human-Only)'
+                : 'Close Registration & Allocate AI'}
             </button>
           </div>
         )}
@@ -577,7 +583,9 @@ export function TournamentHubPage({
         {isCreator && tournament.status === 'review' && (
           <div className="pt-4 border-t border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-400">
-              Review the final ten-franchise human & AI allocation below. Confirm to begin{' '}
+              {tournament.aiFillEmptyTeams === false
+                ? `Review the ${humanCount} human-owned team(s) below (no AI teams). Confirm to begin `
+                : 'Review the final ten-franchise human & AI allocation below. Confirm to begin '}
               {tournament.squadMode === 'official_squads'
                 ? 'the league stage with official season squads.'
                 : tournament.retentionEnabled
@@ -598,16 +606,16 @@ export function TournamentHubPage({
           <p className="text-xs font-medium text-emerald-400 pt-2">{actionMsg}</p>
         )}
 
-        {/* Hub Navigation Tabs */}
-        <div className="pt-2 flex items-center gap-1 overflow-x-auto border-t border-cyan-500/20">
+        {/* Hub Navigation Tabs (smooth Android horizontal swipe) */}
+        <div className="pt-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-t border-cyan-500/20">
           {tabs.map((t) => (
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-2.5 sm:py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                 tab === t.id
-                  ? 'bg-slate-700/90 text-white'
-                  : 'text-slate-400 hover:bg-slate-600 hover:text-white'
+                  ? 'bg-cyan-500/25 border border-cyan-400/45 text-cyan-100'
+                  : 'text-slate-400 border border-transparent hover:bg-slate-700/60 hover:text-white'
               }`}
             >
               {t.label}
@@ -641,7 +649,11 @@ export function TournamentHubPage({
                     <div className="min-w-0">
                       <p className="text-sm font-bold text-slate-100 truncate">{franchise.shortName}</p>
                       <p className="text-[11px] text-slate-400 truncate">
-                        {isClaimedByHuman ? owner?.displayName ?? 'Human' : 'AI Franchise'}
+                        {isClaimedByHuman
+                          ? owner?.displayName ?? 'Human'
+                          : tournament.aiFillEmptyTeams === false
+                            ? 'Open (Excluded if Unclaimed)'
+                            : 'AI Franchise'}
                       </p>
                     </div>
                   </div>
@@ -657,7 +669,13 @@ export function TournamentHubPage({
                     </button>
                   ) : (
                     <span className="text-[11px] text-slate-400">
-                      {isClaimedByHuman ? 'Owned' : tournament.status === 'registration' ? 'Available for AI' : 'AI Controlled'}
+                      {isClaimedByHuman
+                        ? 'Owned'
+                        : tournament.status === 'registration'
+                          ? tournament.aiFillEmptyTeams === false
+                            ? 'Needs Human Owner'
+                            : 'Available for AI'
+                          : 'AI Controlled'}
                     </span>
                   )}
                 </div>

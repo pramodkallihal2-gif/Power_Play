@@ -178,6 +178,7 @@ export const tournaments = pgTable(
     matchesPerOpponent: integer('matches_per_opponent').notNull().default(1),
     oversPerInnings: integer('overs_per_innings').notNull().default(20),
     impactPlayerEnabled: boolean('impact_player_enabled').notNull().default(true),
+    aiFillEmptyTeams: boolean('ai_fill_empty_teams').notNull().default(true),
     tradeWindowClosedByHost: boolean('trade_window_closed_by_host').notNull().default(false),
     decisionTimeoutSec: integer('decision_timeout_sec').notNull().default(45),
     championTeamId: integer('champion_team_id'),

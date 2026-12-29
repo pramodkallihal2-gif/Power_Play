@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, Award, Lock, MessageSquare, Search, Send, Sparkles, Volume2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, Award, Lock, MessageSquare, Search, Send, Sparkles, Volume2, VolumeX, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiJson } from '../lib/firebase.ts';
 import { formatOvers, formatRole, formatStage } from '../lib/format.ts';
 import { playNotifySound } from '../lib/notify-sound.ts';
+import {
+  isCommentaryVoiceEnabled,
+  setCommentaryVoiceEnabled,
+  speakBallDelivery,
+  speakCommentaryResult,
+} from '../lib/commentary-voice.ts';
 import { useSocketRoom } from '../hooks/useSocketRoom.ts';
 import { FranchiseBadge } from '../components/FranchiseBadge.tsx';
 import { VoiceRoomBar } from '../components/VoiceRoomBar.tsx';
@@ -122,6 +128,8 @@ export function MatchRoomPage({
   // Feedback notice for skips & lineup saves
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [skippingMode, setSkippingMode] = useState<'over' | 'innings' | null>(null);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => isCommentaryVoiceEnabled());
+  const lastSpokenSeqRef = useRef<number | null>(null);
 
   // Chat sessions (Private Match Chat + League Chat)
   const [chatTab, setChatTab] = useState<'private' | 'league'>('private');
@@ -170,6 +178,7 @@ export function MatchRoomPage({
     setPrivateMsgs([]);
     setLeagueMsgs([]);
     setChatError(null);
+    lastSpokenSeqRef.current = null;
   }, [matchId]);
 
   useEffect(() => {
@@ -204,6 +213,33 @@ export function MatchRoomPage({
     }
     prevStatusRef.current = curStatus;
   }, [data]);
+
+  // Speak ONLY the latest live ball result loudly in a female voice
+  useEffect(() => {
+    if (!data) return;
+    const latest = data.deliveries?.[0];
+    if (lastSpokenSeqRef.current === null) {
+      // Seed on initial load: 0 for fresh match (so ball #1 speaks!), or latest seq for in-progress/old match
+      lastSpokenSeqRef.current = latest ? latest.sequenceNumber : 0;
+      return;
+    }
+    if (!latest) return;
+    if (latest.sequenceNumber > lastSpokenSeqRef.current) {
+      lastSpokenSeqRef.current = latest.sequenceNumber;
+      if (voiceEnabled && data.match.status === 'in_progress') {
+        speakBallDelivery(latest);
+      }
+    }
+  }, [data, voiceEnabled]);
+
+  const toggleVoiceCommentary = () => {
+    const next = !voiceEnabled;
+    setVoiceEnabled(next);
+    setCommentaryVoiceEnabled(next);
+    if (next) {
+      speakCommentaryResult('Voice commentary ready!');
+    }
+  };
 
   useSocketRoom(`match:${matchId}`, dbUser?.id, (msg) => {
     if (msg.type === 'match_update' || msg.type === 'presence') {
@@ -646,21 +682,36 @@ export function MatchRoomPage({
                 {live.freeHit && <span className="font-bold text-amber-300 mr-2">FREE HIT</span>}
                 {live.lastEventText}
               </p>
-              <div className="flex items-center gap-1.5 font-mono text-xs">
-                {live.currentOverBalls.slice(-6).map((tag, i) => (
-                  <span
-                    key={i}
-                    className={`w-8 h-8 rounded-md flex items-center justify-center font-bold border ${
-                      tag === 'W'
-                        ? 'bg-red-600/90 border-red-400 text-white'
-                        : tag === '4' || tag === '6'
-                          ? 'bg-[#0D6E4F] border-emerald-400 text-white'
-                          : 'bg-white/10 border-white/15 text-slate-200'
-                    }`}
-                  >
-                    {tag}
-                  </span>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleVoiceCommentary}
+                  title={voiceEnabled ? 'Mute female ball-by-ball voice result' : 'Enable loud female ball-by-ball voice result'}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                    voiceEnabled
+                      ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/30'
+                      : 'bg-white/5 border-white/15 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  <span>{voiceEnabled ? 'Voice Result ON' : 'Voice OFF'}</span>
+                </button>
+                <div className="flex items-center gap-1.5 font-mono text-xs">
+                  {live.currentOverBalls.slice(-6).map((tag, i) => (
+                    <span
+                      key={i}
+                      className={`w-8 h-8 rounded-md flex items-center justify-center font-bold border ${
+                        tag === 'W'
+                          ? 'bg-red-600/90 border-red-400 text-white'
+                          : tag === '4' || tag === '6'
+                            ? 'bg-[#0D6E4F] border-emerald-400 text-white'
+                            : 'bg-white/10 border-white/15 text-slate-200'
+                      }`}
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -1423,36 +1474,36 @@ export function MatchRoomPage({
           {match.status === 'in_progress' && (myTeamId || canQuickSim) && (() => {
             const myAutoSim = Boolean(myTeamId && live?.autoSimTeams?.[String(myTeamId)]);
             return (
-              <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
                   {myTeamId && (
                     <>
                       <button
                         disabled={busy || Boolean(pending)}
                         onClick={() => act(`/api/matches/${matchId}/bowl`)}
-                        className="px-5 py-2 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-sm font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                        className="col-span-2 sm:col-span-1 px-5 py-3 sm:py-2 bg-[#0D6E4F] hover:bg-[#09573E] active:scale-[0.98] text-white text-sm font-bold rounded-xl sm:rounded-lg disabled:opacity-40 whitespace-nowrap transition-all"
                       >
                         Bowl Next Ball
                       </button>
                       <button
                         disabled={busy || Boolean(skipReq)}
                         onClick={() => handleSkipAction('over')}
-                        className="px-4 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                        className="px-3 sm:px-4 py-2.5 sm:py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-xl sm:rounded-lg disabled:opacity-40 whitespace-nowrap"
                       >
-                        {skippingMode === 'over' ? 'Skipping Over...' : 'Skip Over'}
+                        {skippingMode === 'over' ? 'Skipping...' : 'Skip Over'}
                       </button>
                       <button
                         disabled={busy || Boolean(skipReq)}
                         onClick={() => handleSkipAction('innings')}
-                        className="px-4 py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                        className="px-3 sm:px-4 py-2.5 sm:py-2 border border-slate-700 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-xl sm:rounded-lg disabled:opacity-40 whitespace-nowrap"
                       >
-                        {skippingMode === 'innings' ? 'Skipping Innings...' : 'Skip Innings'}
+                        {skippingMode === 'innings' ? 'Skipping...' : 'Skip Innings'}
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => act(`/api/matches/${matchId}/auto-sim`, { enabled: !myAutoSim })}
-                        className={`px-3.5 py-2 border text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap ${
+                        className={`col-span-2 sm:col-span-1 px-3.5 py-2.5 sm:py-2 border text-xs font-semibold rounded-xl sm:rounded-lg disabled:opacity-40 whitespace-nowrap ${
                           myAutoSim
                             ? 'bg-amber-500/12 border-amber-500/45 text-amber-200 hover:bg-amber-500/20'
                             : 'bg-[#142038] border-slate-700 text-slate-300 hover:bg-slate-800/80'
@@ -1466,7 +1517,7 @@ export function MatchRoomPage({
                     <button
                       disabled={busy}
                       onClick={handleQuickSim}
-                      className="px-4 py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                      className="col-span-2 sm:col-span-1 px-4 py-2.5 sm:py-2 bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold rounded-xl sm:rounded-lg disabled:opacity-40 whitespace-nowrap"
                     >
                       {busy ? 'Simulating...' : 'Quick Sim AI'}
                     </button>
@@ -1490,7 +1541,7 @@ export function MatchRoomPage({
               <button
                 type="button"
                 onClick={() => setSubTab('live')}
-                className="px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold whitespace-nowrap"
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold whitespace-nowrap"
               >
                 {pending.type === 'bowler' ? 'Pick Bowler Now' : 'Make Decision'}
               </button>
@@ -1498,12 +1549,12 @@ export function MatchRoomPage({
           )}
 
           {/* Sub Tabs */}
-          <div className="flex items-center gap-2 border-b border-cyan-500/20 pb-2">
+          <div className="flex items-center gap-2 border-b border-cyan-500/20 pb-2 overflow-x-auto no-scrollbar">
             {(['live', 'scorecard', 'commentary'] as const).map((t) => (
               <button
                 key={t}
                 onClick={() => setSubTab(t)}
-                className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg capitalize ${
+                className={`px-4 py-2 sm:py-1.5 text-xs font-semibold rounded-lg capitalize whitespace-nowrap shrink-0 ${
                   subTab === t ? 'bg-cyan-500/25 border border-cyan-400/45 text-cyan-100' : 'text-slate-400 hover:bg-slate-700/60 border border-transparent'
                 }`}
               >

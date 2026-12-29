@@ -21,10 +21,32 @@ export default defineConfig(() => {
           theme_color: '#0E1629',
           background_color: '#0E1629',
           display: 'standalone',
+          display_override: ['standalone', 'minimal-ui'],
           orientation: 'any',
+          prefer_related_applications: false,
           categories: ['games', 'sports'],
           start_url: '/',
           scope: '/',
+          shortcuts: [
+            {
+              name: 'My Tournaments',
+              short_name: 'Leagues',
+              url: '/my-tournaments',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Create Tournament',
+              short_name: 'Create',
+              url: '/create',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Player Database',
+              short_name: 'Players',
+              url: '/players',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -48,6 +70,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

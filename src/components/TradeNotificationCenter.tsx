@@ -429,7 +429,7 @@ export function TradeNotificationCenter({ onNavigate }: { onNavigate: (path: str
   const toastPortal =
     toasts.length > 0 && typeof document !== 'undefined'
       ? createPortal(
-          <div className="fixed bottom-4 right-4 z-[9999] flex flex-col gap-3 w-[360px] max-w-[calc(100vw-2rem)] pointer-events-none">
+          <div className="fixed bottom-20 lg:bottom-4 left-3 right-3 sm:left-auto sm:right-4 z-[9999] flex flex-col gap-3 sm:w-[360px] pointer-events-none">
             {toasts.map((toast) => {
               const borderClass =
                 toast.kind === 'incoming'

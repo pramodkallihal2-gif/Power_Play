@@ -29,12 +29,16 @@ export async function generateLeagueFixtures(tournamentId: number): Promise<numb
     .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
     .where(eq(tournamentTeams.tournamentId, tournamentId));
 
-  if (teams.length !== 10) {
-    throw new Error('Exactly ten franchises are required to generate the schedule.');
+  if (teams.length < 2) {
+    throw new Error('At least two franchises are required to generate the schedule.');
   }
 
-  // Circle method round-robin for 10 teams (9 rounds * 5 matches = 45 matches per leg)
-  const arr = [...teams];
+  // Circle method round-robin supporting any team count >= 2 (adds BYE slot for odd counts)
+  type TeamSlot = (typeof teams)[number] | null;
+  const arr: TeamSlot[] = [...teams];
+  if (arr.length % 2 === 1) {
+    arr.push(null); // BYE for odd number of human teams
+  }
   const legs = tournament.matchesPerOpponent === 2 ? 2 : 1;
   const rows: Array<typeof matches.$inferInsert> = [];
   let matchNumber = 1;
@@ -46,6 +50,7 @@ export async function generateLeagueFixtures(tournamentId: number): Promise<numb
       for (let i = 0; i < circle.length / 2; i++) {
         const a = circle[i];
         const b = circle[circle.length - 1 - i];
+        if (!a || !b) continue; // skip BYE pairing
         const home = (round + i + leg) % 2 === 0 ? a : b;
         const away = home.teamId === a.teamId ? b : a;
         const cond =
@@ -100,19 +105,108 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
 
   const maxMatchNum = allMatches.reduce((mx, m) => Math.max(mx, m.matchNumber), 0);
 
-  // Create Qualifier 1 & Eliminator when league ends
-  if (!q1 || !elim) {
+  const loadSortedTeams = async () => {
     const teams = await db
       .select()
       .from(tournamentTeams)
       .where(eq(tournamentTeams.tournamentId, tournamentId));
-
     teams.sort((a, b) => {
       if (b.points !== a.points) return b.points - a.points;
       if (b.nrr !== a.nrr) return b.nrr - a.nrr;
       return b.won - a.won;
     });
+    return teams;
+  };
 
+  // Crown champion once Final finishes (works for 2-team, 3-team, and 4+ team formats)
+  if (finalMatch && finalMatch.status === 'completed' && finalMatch.winnerTeamId) {
+    await db
+      .update(tournaments)
+      .set({
+        status: 'completed',
+        championTeamId: finalMatch.winnerTeamId,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(tournaments.id, tournamentId)));
+    return 'tournament_completed';
+  }
+
+  const teams = await loadSortedTeams();
+
+  // 2-team Human-Only format: Direct Final (1st vs 2nd)
+  if (teams.length === 2) {
+    if (!finalMatch) {
+      await db.insert(matches).values({
+        tournamentId,
+        matchNumber: maxMatchNum + 1,
+        stage: 'final',
+        homeTeamId: teams[0].id,
+        awayTeamId: teams[1].id,
+        venue: VENUE_CONDITIONS[8].venue,
+        pitchType: VENUE_CONDITIONS[8].pitchType,
+        weather: VENUE_CONDITIONS[8].weather,
+        dewFactor: VENUE_CONDITIONS[8].dewFactor,
+        scheduledAt: new Date(Date.now() + 2 * 60 * 60 * 1000),
+        status: 'scheduled',
+        oversLimit: tournament.oversPerInnings,
+        rngSeed: crypto.randomBytes(16).toString('hex'),
+      });
+      await db
+        .update(tournaments)
+        .set({ status: 'playoffs', updatedAt: new Date() })
+        .where(eq(tournaments.id, tournamentId));
+      return 'final_created';
+    }
+    return null;
+  }
+
+  // 3-team Human-Only format: Eliminator (2nd vs 3rd) -> Final (1st vs Eliminator winner)
+  if (teams.length === 3) {
+    if (!elim) {
+      await db.insert(matches).values({
+        tournamentId,
+        matchNumber: maxMatchNum + 1,
+        stage: 'eliminator',
+        homeTeamId: teams[1].id,
+        awayTeamId: teams[2].id,
+        venue: VENUE_CONDITIONS[0].venue,
+        pitchType: VENUE_CONDITIONS[0].pitchType,
+        weather: VENUE_CONDITIONS[0].weather,
+        dewFactor: VENUE_CONDITIONS[0].dewFactor,
+        scheduledAt: new Date(Date.now() + 2 * 60 * 60 * 1000),
+        status: 'scheduled',
+        oversLimit: tournament.oversPerInnings,
+        rngSeed: crypto.randomBytes(16).toString('hex'),
+      });
+      await db
+        .update(tournaments)
+        .set({ status: 'playoffs', updatedAt: new Date() })
+        .where(eq(tournaments.id, tournamentId));
+      return 'playoffs_created';
+    }
+    if (elim.status === 'completed' && !finalMatch && elim.winnerTeamId) {
+      await db.insert(matches).values({
+        tournamentId,
+        matchNumber: maxMatchNum + 1,
+        stage: 'final',
+        homeTeamId: teams[0].id,
+        awayTeamId: elim.winnerTeamId,
+        venue: VENUE_CONDITIONS[8].venue,
+        pitchType: VENUE_CONDITIONS[8].pitchType,
+        weather: VENUE_CONDITIONS[8].weather,
+        dewFactor: VENUE_CONDITIONS[8].dewFactor,
+        scheduledAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        status: 'scheduled',
+        oversLimit: tournament.oversPerInnings,
+        rngSeed: crypto.randomBytes(16).toString('hex'),
+      });
+      return 'final_created';
+    }
+    return null;
+  }
+
+  // Standard 4+ team IPL Top-4 Playoffs: Q1 + Eliminator -> Q2 -> Final
+  if (!q1 || !elim) {
     const top4 = teams.slice(0, 4);
     const now = Date.now() + 2 * 60 * 60 * 1000;
     const toInsert: Array<typeof matches.$inferInsert> = [
@@ -195,19 +289,6 @@ export async function maybeAdvancePlayoffs(tournamentId: number): Promise<string
       rngSeed: crypto.randomBytes(16).toString('hex'),
     });
     return 'final_created';
-  }
-
-  // Crown champion when Final finishes
-  if (finalMatch && finalMatch.status === 'completed' && finalMatch.winnerTeamId) {
-    await db
-      .update(tournaments)
-      .set({
-        status: 'completed',
-        championTeamId: finalMatch.winnerTeamId,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(tournaments.id, tournamentId)));
-    return 'tournament_completed';
   }
 
   return null;

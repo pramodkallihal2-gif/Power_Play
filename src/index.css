@@ -10,6 +10,8 @@
 @layer base {
   html {
     color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: contain;
   }
 
   body {
@@ -24,6 +26,19 @@
     background-size: 48px 48px, 48px 48px, 100% 100%, 100% 100%, 100% 100%;
     background-attachment: fixed;
     color: #f1f5f9;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+
+  /* Avoid Android Chrome scroll jank from fixed radial gradients */
+  @media (max-width: 1024px) {
+    body {
+      background-attachment: scroll;
+    }
+  }
+
+  button, a, [role="button"] {
+    touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {
@@ -54,6 +69,24 @@
   ::-webkit-scrollbar-thumb:hover {
     background: #0ea5e9;
   }
+}
+
+/* Android-friendly horizontal swipe strip without visible scrollbar */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.safe-bottom {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.35rem);
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 /* Luminous cyber broadcast surface */
