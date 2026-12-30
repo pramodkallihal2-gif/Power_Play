@@ -18,6 +18,15 @@ import { broadcastRoom, broadcastUser } from './ws-hub.ts';
 import { generateLeagueFixtures } from './schedule-service.ts';
 
 const resolvingAuctions = new Set<number>();
+const fastForwardingAuctions = new Set<number>();
+
+async function waitForResolutionSlot(tournamentId: number, maxWaitMs = 1500): Promise<boolean> {
+  const start = Date.now();
+  while (resolvingAuctions.has(tournamentId) && Date.now() - start < maxWaitMs) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return !resolvingAuctions.has(tournamentId);
+}
 
 function shuffleIds(ids: number[]): number[] {
   const arr = [...ids];
@@ -413,6 +422,10 @@ export async function placeAuctionBid(
   teamId: number,
   amountLakhs?: number,
 ): Promise<{ success: boolean; bidLakhs: number }> {
+  if (fastForwardingAuctions.has(tournamentId)) {
+    throw new Error('Host is skipping lots — please wait a moment and bid on the new player.');
+  }
+
   const res = await db.transaction(async (tx) => {
     const [tournament] = await tx
       .select()
@@ -429,7 +442,7 @@ export async function placeAuctionBid(
     if (!state || state.status !== 'active' || !state.currentPlayerId) {
       throw new Error('No active auction lot right now.');
     }
-    if (state.timerEndsAt && state.timerEndsAt.getTime() < Date.now() - 1500) {
+    if (state.timerEndsAt && state.timerEndsAt.getTime() < Date.now() - 2500) {
       throw new Error('Lot timer expired — hammering player now.');
     }
 
@@ -984,12 +997,23 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
 export interface ResolveLotOptions {
   onlyIfExpired?: boolean;
   skipAiCheck?: boolean;
+  skipBroadcast?: boolean;
+  skipNextLotAi?: boolean;
   expectedPlayerId?: number;
 }
 
 export async function resolveCurrentAuctionLot(tournamentId: number, opts: ResolveLotOptions = {}) {
-  if (resolvingAuctions.has(tournamentId)) {
+  if (opts.onlyIfExpired && fastForwardingAuctions.has(tournamentId)) {
     return { skipped: true, lotResult: 'unsold' as const, nextPlayerId: null, completed: false };
+  }
+  if (resolvingAuctions.has(tournamentId)) {
+    if (opts.onlyIfExpired) {
+      return { skipped: true, lotResult: 'unsold' as const, nextPlayerId: null, completed: false };
+    }
+    const slotFree = await waitForResolutionSlot(tournamentId);
+    if (!slotFree) {
+      return { skipped: true, lotResult: 'unsold' as const, nextPlayerId: null, completed: false };
+    }
   }
   resolvingAuctions.add(tournamentId);
   try {
@@ -1137,12 +1161,16 @@ export async function resolveCurrentAuctionLot(tournamentId: number, opts: Resol
     if (outcome.completed) {
       await completeAuctionAndScheduleLeague(tournamentId);
     } else {
-      await runAiBidsForCurrentLot(tournamentId, 2);
-      broadcastRoom(`tournament:${tournamentId}`, 'auction_update', {
-        tournamentId,
-        event: 'hammer',
-        ...outcome,
-      });
+      if (!opts.skipNextLotAi) {
+        await runAiBidsForCurrentLot(tournamentId, 2);
+      }
+      if (!opts.skipBroadcast) {
+        broadcastRoom(`tournament:${tournamentId}`, 'auction_update', {
+          tournamentId,
+          event: 'hammer',
+          ...outcome,
+        });
+      }
     }
     return outcome;
   } finally {
@@ -1157,6 +1185,7 @@ export async function sweepExpiredAuctionLots(): Promise<number> {
     .where(and(eq(auctionStates.status, 'active'), lte(auctionStates.timerEndsAt, new Date())));
   let hammered = 0;
   for (const row of expired) {
+    if (fastForwardingAuctions.has(row.tournamentId)) continue;
     try {
       const res = await resolveCurrentAuctionLot(row.tournamentId, {
         onlyIfExpired: true,
@@ -1171,19 +1200,96 @@ export async function sweepExpiredAuctionLots(): Promise<number> {
 }
 
 export async function fastForwardAuctionAi(tournamentId: number, maxLots = 15): Promise<number> {
+  if (fastForwardingAuctions.has(tournamentId)) {
+    return 0;
+  }
+  fastForwardingAuctions.add(tournamentId);
   let processed = 0;
-  for (let i = 0; i < maxLots; i++) {
-    const [state] = await db
+  try {
+    await waitForResolutionSlot(tournamentId, 2000);
+
+    for (let i = 0; i < maxLots; i++) {
+      const [state] = await db
+        .select()
+        .from(auctionStates)
+        .where(eq(auctionStates.tournamentId, tournamentId))
+        .limit(1);
+      if (!state || state.status !== 'active' || !state.currentPlayerId) break;
+      await resolveAiBiddingWar(tournamentId);
+      const outcome = await resolveCurrentAuctionLot(tournamentId, {
+        skipAiCheck: true,
+        skipBroadcast: true,
+        skipNextLotAi: true,
+      });
+      if (outcome.skipped) {
+        await waitForResolutionSlot(tournamentId, 1500);
+        continue;
+      }
+      processed++;
+      if (outcome.completed) break;
+    }
+
+    // Guarantee the final landing lot is freshly opened for ALL human & AI teams to bid cleanly
+    const [afterState] = await db
       .select()
       .from(auctionStates)
       .where(eq(auctionStates.tournamentId, tournamentId))
       .limit(1);
-    if (!state || state.status !== 'active') break;
-    await resolveAiBiddingWar(tournamentId);
-    await resolveCurrentAuctionLot(tournamentId, { skipAiCheck: true });
-    processed++;
+
+    if (afterState && afterState.status === 'active' && afterState.currentPlayerId) {
+      await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select()
+          .from(auctionStates)
+          .where(eq(auctionStates.id, afterState.id))
+          .for('update');
+        if (!locked || locked.status !== 'active' || !locked.currentPlayerId) return;
+        await tx
+          .update(auctionStates)
+          .set({
+            passedTeamIds: [],
+            timerEndsAt: new Date(Date.now() + 30 * 1000),
+            version: locked.version + 1,
+            updatedAt: new Date(),
+          })
+          .where(eq(auctionStates.id, locked.id));
+      });
+
+      // Let AI place initial bids once on the final landing lot (without locking out humans)
+      await runAiBidsForCurrentLot(tournamentId, 2);
+
+      // Re-confirm a full fresh countdown & monotonic version bump so every connected client unblocks immediately
+      await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select()
+          .from(auctionStates)
+          .where(eq(auctionStates.id, afterState.id))
+          .for('update');
+        if (!locked || locked.status !== 'active' || !locked.currentPlayerId) return;
+        const minTimer = Date.now() + 28 * 1000;
+        const currentTimer = locked.timerEndsAt ? locked.timerEndsAt.getTime() : 0;
+        await tx
+          .update(auctionStates)
+          .set({
+            passedTeamIds: [],
+            timerEndsAt: currentTimer < minTimer ? new Date(Date.now() + 30 * 1000) : locked.timerEndsAt,
+            version: locked.version + 1,
+            updatedAt: new Date(),
+          })
+          .where(eq(auctionStates.id, locked.id));
+      });
+    }
+
+    // Emit ONE single authoritative broadcast so clients don't race out-of-order fetches
+    broadcastRoom(`tournament:${tournamentId}`, 'auction_update', {
+      tournamentId,
+      event: 'fast_forward',
+      processed,
+    });
+    return processed;
+  } finally {
+    fastForwardingAuctions.delete(tournamentId);
   }
-  return processed;
 }
 
 export async function completeAuctionAndScheduleLeague(tournamentId: number): Promise<void> {

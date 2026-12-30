@@ -730,6 +730,8 @@ export function MatchRoomPage({
                 label="Match Voice Room — Active Participants"
                 userId={dbUser.id}
                 displayName={myTeamWrapped ? `${dbUser.displayName} (${myTeamWrapped.franchise.code})` : `${dbUser.displayName} (Host)`}
+                tournamentId={match.tournamentId}
+                returnPath={`/matches/${matchId}`}
                 tone="dark"
               />
             </div>

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, Copy, MessageCircle, Send, Trophy } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useVoice } from '../context/VoiceContext.tsx';
 import { apiJson } from '../lib/firebase.ts';
 import { formatNrr, formatStage } from '../lib/format.ts';
 import { useSocketRoom } from '../hooks/useSocketRoom.ts';
@@ -49,7 +50,10 @@ export function TournamentHubPage({
   onNavigate: (path: string) => void;
 }) {
   const { dbUser, openAuthModal } = useAuth();
+  const { setAvailableRoom, clearAvailableRoom } = useVoice();
   const [data, setData] = useState<TournamentDetail | null>(null);
+  const loadSeqRef = useRef(0);
+  const debounceTimerRef = useRef<number | null>(null);
   const validInitialTab: HubTab =
     initialTab && ['overview', 'retention', 'auction', 'standings', 'matches', 'squads', 'trades', 'stats', 'chat'].includes(initialTab)
       ? (initialTab as HubTab)
@@ -80,22 +84,78 @@ export function TournamentHubPage({
 
   const load = useCallback(
     (codeOverride?: string) => {
+      const seq = ++loadSeqRef.current;
       const code = (codeOverride ?? activeCode).trim().toUpperCase();
       const qs = code ? `?code=${encodeURIComponent(code)}` : '';
       apiJson<TournamentDetail>(`/api/tournaments/${tournamentId}${qs}`)
         .then((res) => {
-          setData(res);
+          if (seq !== loadSeqRef.current) return;
+          setData((prev) => {
+            if (
+              prev &&
+              prev.tournament.id === res.tournament.id &&
+              prev.auction &&
+              res.auction &&
+              res.auction.state.version < prev.auction.state.version
+            ) {
+              return { ...res, auction: prev.auction };
+            }
+            return res;
+          });
           setError(null);
         })
-        .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load tournament.'))
-        .finally(() => setLoading(false));
+        .catch((err) => {
+          if (seq !== loadSeqRef.current) return;
+          setError(err instanceof Error ? err.message : 'Unable to load tournament.');
+        })
+        .finally(() => {
+          if (seq === loadSeqRef.current) setLoading(false);
+        });
     },
     [tournamentId, activeCode],
   );
 
+  const scheduleLoad = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      load();
+    }, 120);
+  }, [load]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     load();
   }, [load, dbUser]);
+
+  // Register persistent tournament-wide voice room whenever user is inside this tournament
+  const registeredVoiceRoom = `voice:tournament:${tournamentId}`;
+  useEffect(() => {
+    if (!dbUser || !data?.tournament) return;
+    const myWrapped = data.myTeam ? data.teams.find((t) => t.team.id === data.myTeam!.id) : null;
+    setAvailableRoom({
+      room: registeredVoiceRoom,
+      label: `${data.tournament.name} Voice`,
+      tournamentId: data.tournament.id,
+      returnPath: `/tournaments/${data.tournament.id}`,
+      displayName: myWrapped ? `${dbUser.displayName} (${myWrapped.franchise.code})` : dbUser.displayName,
+    });
+  }, [dbUser, data?.tournament.id, data?.tournament.name, data?.myTeam?.id, data?.teams, registeredVoiceRoom, setAvailableRoom]);
+
+  useEffect(() => {
+    return () => {
+      clearAvailableRoom(registeredVoiceRoom);
+    };
+  }, [clearAvailableRoom, registeredVoiceRoom]);
 
   useEffect(() => {
     if (
@@ -129,7 +189,7 @@ export function TournamentHubPage({
       return;
     }
     if (msg.type === 'tournament_update' || msg.type === 'auction_update' || msg.type === 'presence') {
-      load();
+      scheduleLoad();
     } else if (msg.type === 'chat_message' && msg.payload) {
       const incoming = msg.payload as TournamentDetail['messages'][number];
       setData((prev) => {
@@ -385,10 +445,10 @@ export function TournamentHubPage({
             {tournament.description && <p className="text-sm text-slate-400 mt-1">{tournament.description}</p>}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
             <button
               onClick={copyInvite}
-              className="inline-flex items-center gap-2 px-3.5 py-2 border border-slate-700 hover:bg-slate-800/80 rounded-lg text-xs font-semibold text-slate-200 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-2 px-3 min-h-[38px] border border-slate-700 hover:bg-slate-800/80 rounded-lg text-xs font-semibold text-slate-200 whitespace-nowrap"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? 'Link Copied' : `Invite: ${tournament.inviteCode}`}
@@ -397,7 +457,7 @@ export function TournamentHubPage({
               href={waInviteHref}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#25D366] hover:bg-[#1ebe5b] rounded-lg text-xs font-bold text-slate-950 whitespace-nowrap transition-colors"
+              className="inline-flex items-center justify-center gap-1.5 px-3 min-h-[38px] bg-[#25D366] hover:bg-[#1ebe5b] rounded-lg text-xs font-bold text-slate-950 whitespace-nowrap transition-colors"
             >
               <MessageCircle className="w-3.5 h-3.5" />
               WhatsApp
@@ -405,7 +465,7 @@ export function TournamentHubPage({
             {myTeam && (
               <button
                 onClick={toggleAiTakeover}
-                className={`px-3.5 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                className={`px-3 min-h-[38px] rounded-lg text-xs font-semibold border whitespace-nowrap ${
                   myTeam.aiTakeoverActive
                     ? 'bg-amber-500/12 border-amber-500/45 text-amber-300'
                     : 'bg-[#142038] border-slate-700 text-slate-300 hover:bg-slate-800/80'
@@ -418,7 +478,7 @@ export function TournamentHubPage({
               !confirmDeleteOpen ? (
                 <button
                   onClick={() => setConfirmDeleteOpen(true)}
-                  className="px-3.5 py-2 rounded-lg text-xs font-semibold border border-red-500/35 text-red-400 hover:bg-red-500/15 whitespace-nowrap"
+                  className="px-3 min-h-[38px] rounded-lg text-xs font-semibold border border-red-500/35 text-red-400 hover:bg-red-500/15 whitespace-nowrap"
                 >
                   Delete Tournament
                 </button>
@@ -427,14 +487,14 @@ export function TournamentHubPage({
                   <button
                     disabled={busy}
                     onClick={handleRequestDelete}
-                    className="px-3 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white whitespace-nowrap disabled:opacity-40"
+                    className="px-3 min-h-[38px] rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white whitespace-nowrap disabled:opacity-40"
                   >
                     {humanCount <= 1 ? 'Confirm Delete' : 'Send Delete Vote'}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteOpen(false)}
-                    className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800/80 whitespace-nowrap"
+                    className="px-3 min-h-[38px] rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800/80 whitespace-nowrap"
                   >
                     Cancel
                   </button>
@@ -727,7 +787,6 @@ export function TournamentHubPage({
           isCreator={isCreator}
           initialSnapshot={auction}
           onUpdated={load}
-          onViewSquad={() => setTab('squads')}
         />
       )}
 

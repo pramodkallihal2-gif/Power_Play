@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AuthProvider } from './context/AuthContext.tsx';
+import { VoiceProvider, useVoice } from './context/VoiceContext.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import { Layout } from './components/Layout.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -12,6 +13,7 @@ import { MatchRoomPage } from './pages/MatchRoomPage.tsx';
 import { AdminPage, ProfilePage, SettingsPage, StatisticsHubPage } from './pages/ProfileSettingsAdminPage.tsx';
 
 function RouterShell() {
+  const { requestNavigate } = useVoice();
   const [fullUrl, setFullUrl] = useState(
     () => `${window.location.pathname}${window.location.search}`,
   );
@@ -24,9 +26,12 @@ function RouterShell() {
 
   const navigate = (path: string) => {
     if (path === fullUrl) return;
-    window.history.pushState({}, '', path);
-    setFullUrl(path);
-    window.scrollTo({ top: 0 });
+    const go = () => {
+      window.history.pushState({}, '', path);
+      setFullUrl(path);
+      window.scrollTo({ top: 0 });
+    };
+    requestNavigate(path, go);
   };
 
   const [pathname, searchStr] = fullUrl.split('?');
@@ -87,9 +92,11 @@ function RouterShell() {
 export default function App() {
   return (
     <AuthProvider>
-      <RouterShell />
-      <AuthModal />
-      <OfflineIndicator />
+      <VoiceProvider>
+        <RouterShell />
+        <AuthModal />
+        <OfflineIndicator />
+      </VoiceProvider>
     </AuthProvider>
   );
 }

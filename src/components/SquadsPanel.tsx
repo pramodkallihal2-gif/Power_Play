@@ -31,13 +31,13 @@ export function SquadsPanel({ teams, squads, defaultTeamId }: SquadsPanelProps) 
   const overseasCount = allInTeam.filter((s) => s.player.isOverseas).length;
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap gap-2">
+    <div className="space-y-4 sm:space-y-5">
+      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
         {teams.map((t) => (
           <button
             key={t.team.id}
             onClick={() => setSelectedTeamId(t.team.id)}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-2 px-3 min-h-[38px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               activeTeam?.team.id === t.team.id
                 ? 'bg-slate-700/90 text-white border-emerald-500/60'
                 : 'bg-[#142038] text-slate-300 border-cyan-500/20 hover:border-slate-700'
@@ -51,26 +51,26 @@ export function SquadsPanel({ teams, squads, defaultTeamId }: SquadsPanelProps) 
 
       {activeTeam && (
         <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
-          <div className="p-5 border-b border-cyan-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
+          <div className="p-4 sm:p-5 border-b border-cyan-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+            <div className="flex items-center gap-3">
               <FranchiseBadge
                 code={activeTeam.franchise.code}
                 primaryColor={activeTeam.franchise.primaryColor}
                 textColor={activeTeam.franchise.textColor}
               />
-              <div>
-                <h3 className="text-lg font-bold text-slate-100">{activeTeam.franchise.name}</h3>
-                <p className="text-xs text-slate-400 tabular-nums">
-                  {activeTeam.team.isAi ? 'AI Franchise' : activeTeam.owner?.displayName ?? 'Human Owner'} · {allInTeam.length} players ({overseasCount} overseas) · Purse left {formatCurrencyLakhs(activeTeam.team.purseRemainingLakhs)}
+              <div className="min-w-0">
+                <h3 className="text-base sm:text-lg font-bold text-slate-100 truncate">{activeTeam.franchise.name}</h3>
+                <p className="text-[11px] sm:text-xs text-slate-400 tabular-nums">
+                  {activeTeam.team.isAi ? 'AI Franchise' : activeTeam.owner?.displayName ?? 'Human Owner'} · {allInTeam.length} players ({overseasCount} OS) · Purse {formatCurrencyLakhs(activeTeam.team.purseRemainingLakhs)}
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-2 sm:flex items-center gap-2">
               <select
                 value={roleFilter}
                 onChange={(e) => setRoleFilter(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-[#142038] border border-slate-700 rounded-lg"
+                className="px-3 min-h-[38px] text-xs bg-[#142038] border border-slate-700 rounded-lg text-slate-100 w-full"
               >
                 <option value="">All Roles</option>
                 <option value="batter">Batters</option>
@@ -81,7 +81,7 @@ export function SquadsPanel({ teams, squads, defaultTeamId }: SquadsPanelProps) 
               <select
                 value={originFilter}
                 onChange={(e) => setOriginFilter(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-[#142038] border border-slate-700 rounded-lg"
+                className="px-3 min-h-[38px] text-xs bg-[#142038] border border-slate-700 rounded-lg text-slate-100 w-full"
               >
                 <option value="">All Origins</option>
                 <option value="domestic">Domestic</option>
@@ -90,7 +90,35 @@ export function SquadsPanel({ teams, squads, defaultTeamId }: SquadsPanelProps) 
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Player Cards */}
+          <div className="md:hidden divide-y divide-cyan-500/15">
+            {teamPlayers.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-400">
+                No players acquired matching this filter yet.
+              </p>
+            ) : (
+              teamPlayers.map(({ squad, player }) => (
+                <div key={squad.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-slate-100 truncate">
+                      {player.name}
+                      {player.isOverseas && <span className="ml-1.5 text-[10px] font-bold text-amber-300">OS</span>}
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5 capitalize">
+                      {formatRole(player.role)} · {player.country} · {squad.acquisitionType}
+                    </p>
+                  </div>
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <p className="text-xs font-bold text-emerald-300">{formatCurrencyLakhs(squad.priceLakhs)}</p>
+                    <p className="text-[10px] text-slate-400">OVR {player.overallRating} · {player.battingRating}/{player.bowlingRating}</p>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs font-semibold text-slate-400 text-left">
                 <tr>

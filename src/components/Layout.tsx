@@ -16,6 +16,7 @@ import {
 import { useAuth } from '../context/AuthContext.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { TradeNotificationCenter } from './TradeNotificationCenter.tsx';
+import { GlobalVoiceDock } from './GlobalVoiceDock.tsx';
 
 interface LayoutProps {
   currentPath: string;
@@ -202,6 +203,8 @@ export function Layout({ currentPath, onNavigate, breadcrumb, primaryAction, chi
             )}
           </div>
         </header>
+
+        <GlobalVoiceDock currentPath={currentPath} onNavigate={onNavigate} />
 
         <main className="flex-1 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto">
           {children}
