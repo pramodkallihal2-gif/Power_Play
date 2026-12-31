@@ -3,6 +3,145 @@
 let audioCtx: AudioContext | null = null;
 const MUTE_KEY = 'powerplay_sound_muted';
 const AUCTION_VOICE_KEY = 'powerplay_auction_voice';
+const LOCAL_AUDIO_PREFIX = 'powerplay_custom_audio_';
+
+export type CustomAudioKind = 'victory_anthem' | 'defeat_sting';
+
+export interface CustomAudioMetaItem {
+  filename: string;
+  mimeType: string;
+  updatedAt: string;
+  source: 'server' | 'personal';
+}
+
+let serverAudioMeta: Record<CustomAudioKind, { filename: string; mimeType: string; updatedAt: string } | null> = {
+  victory_anthem: null,
+  defeat_sting: null,
+};
+let serverWinnerGlimpse: { filename: string; mimeType: string; updatedAt: string; url: string } | null = null;
+let metaLoaded = false;
+let activeCustomAudioEl: HTMLAudioElement | null = null;
+
+export function getWinnerGlimpseInfo(): typeof serverWinnerGlimpse {
+  return serverWinnerGlimpse;
+}
+
+export async function refreshCustomAudioMeta(): Promise<typeof serverAudioMeta> {
+  if (typeof window === 'undefined') return serverAudioMeta;
+  try {
+    const res = await fetch('/api/audio/meta', { cache: 'no-store' });
+    if (res.ok) {
+      const json = (await res.json()) as {
+        audio?: Partial<Record<CustomAudioKind | 'winner_glimpse', { filename: string; mimeType: string; updatedAt: string } | null>>;
+      };
+      serverAudioMeta = {
+        victory_anthem: json.audio?.victory_anthem ?? null,
+        defeat_sting: json.audio?.defeat_sting ?? null,
+      };
+      const wg = json.audio?.winner_glimpse ?? null;
+      serverWinnerGlimpse = wg
+        ? { ...wg, url: `/api/audio/winner_glimpse?v=${encodeURIComponent(wg.updatedAt)}` }
+        : null;
+      metaLoaded = true;
+    }
+  } catch {
+    // Ignore transient network errors; fall back to local/built-in audio
+  }
+  return serverAudioMeta;
+}
+
+export function getLocalCustomAudio(kind: CustomAudioKind): { dataUrl: string; filename: string; mimeType: string; updatedAt: string } | null {
+  try {
+    const raw = window.localStorage.getItem(`${LOCAL_AUDIO_PREFIX}${kind}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { dataUrl?: string; filename?: string; mimeType?: string; updatedAt?: string };
+    if (parsed?.dataUrl) {
+      return {
+        dataUrl: parsed.dataUrl,
+        filename: parsed.filename ?? 'custom-audio',
+        mimeType: parsed.mimeType ?? 'audio/mpeg',
+        updatedAt: parsed.updatedAt ?? '',
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+export function setLocalCustomAudio(kind: CustomAudioKind, payload: { dataUrl: string; filename: string; mimeType: string }): boolean {
+  try {
+    window.localStorage.setItem(
+      `${LOCAL_AUDIO_PREFIX}${kind}`,
+      JSON.stringify({ ...payload, updatedAt: new Date().toISOString() }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearLocalCustomAudio(kind: CustomAudioKind): void {
+  try {
+    window.localStorage.removeItem(`${LOCAL_AUDIO_PREFIX}${kind}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getActiveCustomAudioInfo(kind: CustomAudioKind): CustomAudioMetaItem | null {
+  const local = getLocalCustomAudio(kind);
+  if (local) {
+    return { filename: local.filename, mimeType: local.mimeType, updatedAt: local.updatedAt, source: 'personal' };
+  }
+  const srv = serverAudioMeta[kind];
+  if (srv) {
+    return { ...srv, source: 'server' };
+  }
+  return null;
+}
+
+export function stopCustomAudio(): void {
+  if (activeCustomAudioEl) {
+    try {
+      activeCustomAudioEl.pause();
+      activeCustomAudioEl.currentTime = 0;
+    } catch {
+      // ignore
+    }
+    activeCustomAudioEl = null;
+  }
+}
+
+function tryPlayCustomAudio(kind: CustomAudioKind): boolean {
+  if (typeof window === 'undefined') return false;
+  const local = getLocalCustomAudio(kind);
+  const srv = serverAudioMeta[kind];
+  const src = local
+    ? local.dataUrl
+    : srv
+      ? `/api/audio/${kind}?v=${encodeURIComponent(srv.updatedAt)}`
+      : null;
+  if (!src) return false;
+  try {
+    stopCustomAudio();
+    const audio = new Audio(src);
+    audio.volume = 1;
+    activeCustomAudioEl = audio;
+    audio.play().catch(() => {
+      // Autoplay blocked or corrupt file; fall back silently
+      if (activeCustomAudioEl === audio) activeCustomAudioEl = null;
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Kick off metadata fetch early so match-end Victory/Losing custom audio plays instantaneously
+if (typeof window !== 'undefined' && !metaLoaded) {
+  void refreshCustomAudioMeta();
+}
 
 export function isSoundMuted(): boolean {
   try {
@@ -63,6 +202,13 @@ export type SoundKind =
 
 export function playNotifySound(kind: SoundKind): void {
   if (typeof window === 'undefined' || isSoundMuted()) return;
+  // Prefer custom uploaded Victory or Losing audio when configured
+  if (kind === 'victory_anthem' || kind === 'defeat_sting') {
+    if (tryPlayCustomAudio(kind)) {
+      navigator.vibrate?.(kind === 'victory_anthem' ? [120, 60, 120, 60, 200] : [200, 80, 120]);
+      return;
+    }
+  }
   try {
     const ctx = getCtx();
     if (!ctx) return;

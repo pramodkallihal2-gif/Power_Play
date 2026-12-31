@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Gavel, Mic, Users, Volume2, VolumeX } from 'lucide-react';
+import { ChevronDown, ChevronUp, Clock, Gavel, Mic, Users, Volume2, VolumeX } from 'lucide-react';
 import { apiJson } from '../lib/firebase.ts';
 import { formatCurrencyLakhs, getPlayerCapacity, type PlayerCapacityCategory } from '../lib/format.ts';
 import { getAuctionBlock } from '../lib/auction-blocks.ts';
@@ -196,6 +196,8 @@ export function AuctionPanel({
     blockSummary = [],
     poolScope = 'full_pool',
     participatingFranchiseCodes = [],
+    autoAiProxyTeamIds = [],
+    takeoverReminders = [],
     recentBids,
     currentLotContenders = [],
     squadCounts,
@@ -205,6 +207,10 @@ export function AuctionPanel({
     unsoldPlayers = [],
     soldLots = [],
   } = snap;
+  const autoAiProxySet = new Set(autoAiProxyTeamIds);
+  const autoAiProxyCodes = teams
+    .filter((t) => autoAiProxySet.has(t.team.id))
+    .map((t) => t.franchise.code);
   const activeBlockLabel = currentBlock ?? (currentPlayer ? getAuctionBlock(currentPlayer) : null);
   const currentCapacity = currentPlayer ? getPlayerCapacity(currentPlayer) : null;
   const normalizedSearch = poolSearch.trim().toLowerCase();
@@ -361,6 +367,54 @@ export function AuctionPanel({
             )}
           </div>
 
+          {state.status === 'active' && takeoverReminders.filter((r) => r.status === 'warning').length > 0 && (
+            <div className="mt-2.5 space-y-2">
+              {takeoverReminders
+                .filter((r) => r.status === 'warning')
+                .map((r) => {
+                  const secs = Math.max(0, Math.ceil((r.takeoverAt - Date.now()) / 1000));
+                  const isMine = myTeam?.team.id === r.teamId;
+                  return (
+                    <div
+                      key={r.key}
+                      className="px-3.5 py-2 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-xs text-cyan-100 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span className="inline-flex items-center gap-1.5 leading-snug">
+                        <Clock className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                        <span>
+                          <strong>In-Web Reminder ({r.franchiseCode}):</strong>{' '}
+                          Owner away — AI takes over <strong>auction only</strong> in <strong>{secs}s</strong> if no response.
+                        </span>
+                      </span>
+                      {isMine && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiJson(`/api/tournaments/${tournament.id}/auction/respond`, { method: 'POST' });
+                            refresh();
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+                        >
+                          I&apos;m Here
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+
+          {autoAiProxyCodes.length > 0 && state.status === 'active' && (
+            <div className="mt-2.5 px-3.5 py-2 rounded-lg bg-amber-500/15 border border-amber-400/40 text-xs text-amber-100 flex flex-wrap items-center gap-2">
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/50 text-[10px] font-bold uppercase tracking-wide text-amber-200">
+                Auction AI Proxy
+              </span>
+              <span className="leading-snug">
+                No response in 20s after reminder for <strong>{autoAiProxyCodes.join(', ')}</strong> — AI is handling their <strong>auction bids only</strong> (not matches) and hands control back when they return.
+              </span>
+            </div>
+          )}
+
           {currentPlayer ? (
             <div className="pt-5 grid lg:grid-cols-3 gap-5 items-start">
               <div className="lg:col-span-2 space-y-2.5">
@@ -449,7 +503,11 @@ export function AuctionPanel({
                           {highestBidder.franchise.name}
                         </p>
                         <p className="text-[11px] text-slate-300 truncate">
-                          {highestBidder.team.isAi ? 'AI Franchise' : highestBidder.owner?.displayName ?? 'Human Owner'}
+                          {highestBidder.team.isAi
+                            ? 'AI Franchise'
+                            : autoAiProxySet.has(highestBidder.team.id)
+                              ? `${highestBidder.owner?.displayName ?? 'Human'} · AI Proxy (Away)`
+                              : highestBidder.owner?.displayName ?? 'Human Owner'}
                         </p>
                       </div>
                     </div>
@@ -659,6 +717,11 @@ export function AuctionPanel({
                           <span className="ml-1.5 text-[11px] font-normal text-slate-400">
                             {t.team.isAi ? 'AI' : t.owner?.displayName ?? 'Human'}
                           </span>
+                          {autoAiProxySet.has(t.team.id) && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[9px] font-bold uppercase text-amber-200 align-middle">
+                              AI Proxy
+                            </span>
+                          )}
                         </p>
                         <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] font-mono tabular-nums text-slate-300">
                           <span>Sq {sc?.count ?? 0}/{tournament.maxSquadSize}</span>
@@ -758,7 +821,12 @@ export function AuctionPanel({
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-xs text-slate-400 whitespace-nowrap">
-                        {t.team.isAi ? 'AI' : t.owner?.displayName ?? 'Human'}
+                        <span>{t.team.isAi ? 'AI' : t.owner?.displayName ?? 'Human'}</span>
+                        {autoAiProxySet.has(t.team.id) && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[10px] font-bold uppercase text-amber-200">
+                            AI Proxy (Away)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">{sc?.count ?? 0}/{tournament.maxSquadSize}</td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">{sc?.overseasCount ?? 0}/{tournament.maxOverseas}</td>

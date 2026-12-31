@@ -348,6 +348,29 @@ export function TradeNotificationCenter({ onNavigate }: { onNavigate: (path: str
           'chat',
         );
       }
+    } else if (msg.type === 'ai_takeover_warning' && msg.payload) {
+      const payload = msg.payload as {
+        tournamentId?: number;
+        tournamentName?: string;
+        franchiseCode?: string;
+        phase?: 'retention' | 'auction';
+        key?: string;
+      };
+      if (payload.tournamentId && payload.phase) {
+        const phaseLabel = payload.phase === 'retention' ? 'Retention' : 'Mega Auction';
+        pushToast(
+          {
+            key: `takeover-${payload.key ?? Date.now()}-${Date.now()}`,
+            path: `/tournaments/${payload.tournamentId}?tab=${payload.phase}`,
+            title: `Action Needed (20s) · ${payload.franchiseCode ?? 'Team'}`,
+            body: `Respond in ${phaseLabel} (${payload.tournamentName ?? 'League'}) within 20s or AI will temporarily step in (not matches).`,
+            kind: 'reminder',
+            timeLabel: nowTimeLabel(),
+          },
+          'reminder',
+        );
+      }
+      loadNotifications();
     }
   });
 

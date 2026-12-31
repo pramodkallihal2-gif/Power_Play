@@ -11,11 +11,12 @@ import {
   tournamentTeams,
   type MatchLiveState,
 } from '../db/schema.ts';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import {
   computeNrr,
   createInitialInningsState,
   hashSeedToUint32,
+  isSpinBowler,
   maxOversPerBowler,
   nextRand,
   simulateDelivery,
@@ -137,7 +138,7 @@ export async function getFullMatchDetail(matchId: number) {
     .from(matchDeliveries)
     .where(eq(matchDeliveries.matchId, match.id))
     .orderBy(desc(matchDeliveries.sequenceNumber))
-    .limit(60);
+    .limit(320);
 
   const stats = await db
     .select({ stat: playerMatchStats, player: players })
@@ -152,6 +153,256 @@ export async function getFullMatchDetail(matchId: number) {
     .from(tournaments)
     .where(eq(tournaments.id, match.tournamentId))
     .limit(1);
+
+  // Build real live Head-to-Head player matchup stats (today + entire tournament + style/phase edge)
+  const headToHead: Array<{
+    batterId: number;
+    bowlerId: number;
+    isStriker: boolean;
+    phaseLabel: string;
+    styleTag: string;
+    batterEdgePct: number;
+    verdict: string;
+    insight: string;
+    today: {
+      runs: number; balls: number; fours: number; sixes: number; dots: number; wickets: number;
+      sr: number; dotPct: number; avg: number | null; recentBalls: string[];
+    };
+    tournament: {
+      runs: number; balls: number; fours: number; sixes: number; dots: number; wickets: number;
+      sr: number; dotPct: number; avg: number | null; recentBalls: string[]; matchesFaced: number;
+    };
+    batterForm: {
+      tournamentRuns: number; tournamentBalls: number; tournamentSr: number; tournamentMatches: number;
+      careerRuns: number; careerSr: number;
+    };
+    bowlerForm: {
+      tournamentWickets: number; tournamentBalls: number; tournamentEcon: number; tournamentMatches: number;
+      careerWickets: number; careerEcon: number;
+    };
+  }> = [];
+
+  if (match.liveState?.currentBowlerId) {
+    const bowlerId = match.liveState.currentBowlerId;
+    const activeBatters = [
+      match.liveState.strikerId ? { id: match.liveState.strikerId, isStriker: true } : null,
+      match.liveState.nonStrikerId ? { id: match.liveState.nonStrikerId, isStriker: false } : null,
+    ].filter((x): x is { id: number; isStriker: boolean } => Boolean(x));
+
+    if (activeBatters.length > 0) {
+      const batterIds = activeBatters.map((b) => b.id);
+      const h2hPlayerRows = await db
+        .select()
+        .from(players)
+        .where(inArray(players.id, [...batterIds, bowlerId]));
+      const pMap = new Map<number, typeof players.$inferSelect>();
+      for (const p of h2hPlayerRows) pMap.set(p.id, p);
+      const bowler = pMap.get(bowlerId);
+
+      const tournamentMatchRows = await db
+        .select({ id: matches.id })
+        .from(matches)
+        .where(eq(matches.tournamentId, match.tournamentId));
+      const tMatchIds = tournamentMatchRows.map((m) => m.id);
+
+      const tH2hRows =
+        tMatchIds.length > 0
+          ? await db
+              .select({
+                matchId: matchDeliveries.matchId,
+                batterId: matchDeliveries.batterId,
+                bowlerId: matchDeliveries.bowlerId,
+                runsBatter: matchDeliveries.runsBatter,
+                isLegal: matchDeliveries.isLegal,
+                isWicket: matchDeliveries.isWicket,
+                wicketType: matchDeliveries.wicketType,
+                dismissedPlayerId: matchDeliveries.dismissedPlayerId,
+                extraType: matchDeliveries.extraType,
+                sequenceNumber: matchDeliveries.sequenceNumber,
+              })
+              .from(matchDeliveries)
+              .where(
+                and(
+                  inArray(matchDeliveries.matchId, tMatchIds),
+                  eq(matchDeliveries.bowlerId, bowlerId),
+                  inArray(matchDeliveries.batterId, batterIds),
+                ),
+              )
+              .orderBy(asc(matchDeliveries.sequenceNumber))
+          : [];
+
+      const formStats = await db
+        .select({
+          playerId: playerMatchStats.playerId,
+          matchId: playerMatchStats.matchId,
+          runsScored: playerMatchStats.runsScored,
+          ballsFaced: playerMatchStats.ballsFaced,
+          wickets: playerMatchStats.wickets,
+          ballsBowled: playerMatchStats.ballsBowled,
+          runsConceded: playerMatchStats.runsConceded,
+        })
+        .from(playerMatchStats)
+        .where(
+          and(
+            eq(playerMatchStats.tournamentId, match.tournamentId),
+            inArray(playerMatchStats.playerId, [...batterIds, bowlerId]),
+          ),
+        );
+
+      const formatTag = (d: {
+        isWicket: boolean;
+        wicketType: string | null;
+        extraType: string | null;
+        runsBatter: number;
+      }) => {
+        if (d.isWicket && d.wicketType !== 'run out') return 'W';
+        if (d.extraType === 'wide') return 'WD';
+        if (d.extraType === 'no_ball') return d.runsBatter > 0 ? `${d.runsBatter}NB` : 'NB';
+        if (d.runsBatter === 0) return '•';
+        return String(d.runsBatter);
+      };
+
+      const buildSplit = (rows: typeof tH2hRows, batterId: number) => {
+        let runs = 0;
+        let balls = 0;
+        let fours = 0;
+        let sixes = 0;
+        let dots = 0;
+        let wickets = 0;
+        for (const r of rows) {
+          runs += r.runsBatter;
+          if (r.isLegal || r.extraType === 'no_ball') balls += 1;
+          if (r.runsBatter === 4) fours += 1;
+          if (r.runsBatter === 6) sixes += 1;
+          if (r.isLegal && r.runsBatter === 0 && !r.isWicket) dots += 1;
+          if (r.isWicket && r.wicketType !== 'run out' && (!r.dismissedPlayerId || r.dismissedPlayerId === batterId)) {
+            wickets += 1;
+          }
+        }
+        const sr = balls > 0 ? Number(((runs / balls) * 100).toFixed(1)) : 0;
+        const dotPct = balls > 0 ? Math.round((dots / balls) * 100) : 0;
+        const avg = wickets > 0 ? Number((runs / wickets).toFixed(1)) : null;
+        const recentBalls = rows.slice(-8).map(formatTag);
+        return { runs, balls, fours, sixes, dots, wickets, sr, dotPct, avg, recentBalls };
+      };
+
+      const currentOver = Math.floor(match.liveState.legalBalls / 6);
+      const isSuperOver = match.liveState.inningsNumber >= 3;
+      const phaseLabel = isSuperOver
+        ? 'Super Over'
+        : currentOver < Math.max(2, Math.round(match.oversLimit * 0.3))
+          ? 'Powerplay'
+          : currentOver >= Math.max(4, match.oversLimit - Math.max(2, Math.round(match.oversLimit * 0.25)))
+            ? 'Death Overs'
+            : 'Middle Overs';
+
+      const bowlFormRows = formStats.filter((f) => f.playerId === bowlerId);
+      const bwMatches = new Set(bowlFormRows.map((r) => r.matchId)).size;
+      const bwWkts = bowlFormRows.reduce((s, r) => s + r.wickets, 0);
+      const bwBalls = bowlFormRows.reduce((s, r) => s + r.ballsBowled, 0);
+      const bwRuns = bowlFormRows.reduce((s, r) => s + r.runsConceded, 0);
+      const bwEcon = bwBalls > 0 ? Number((bwRuns / (bwBalls / 6)).toFixed(2)) : 0;
+
+      for (const bInfo of activeBatters) {
+        const batter = pMap.get(bInfo.id);
+        const allForPair = tH2hRows.filter((r) => r.batterId === bInfo.id);
+        const todayForPair = allForPair.filter((r) => r.matchId === match.id);
+        const todaySplit = buildSplit(todayForPair, bInfo.id);
+        const tournSplit = {
+          ...buildSplit(allForPair, bInfo.id),
+          matchesFaced: new Set(allForPair.map((r) => r.matchId)).size,
+        };
+
+        const batFormRows = formStats.filter((f) => f.playerId === bInfo.id);
+        const btMatches = new Set(batFormRows.map((r) => r.matchId)).size;
+        const btRuns = batFormRows.reduce((s, r) => s + r.runsScored, 0);
+        const btBalls = batFormRows.reduce((s, r) => s + r.ballsFaced, 0);
+        const btSr = btBalls > 0 ? Number(((btRuns / btBalls) * 100).toFixed(1)) : 0;
+
+        // Tactical cricket style matchup (hand + pace/spin + pitch + phase + ratings + real H2H weight)
+        const batHand = batter?.battingStyle?.toLowerCase().includes('left') ? 'LHB' : 'RHB';
+        const bowlStyleRaw = bowler?.bowlingStyle && bowler.bowlingStyle !== 'None' ? bowler.bowlingStyle : 'Pace';
+        const isSpin = isSpinBowler(bowlStyleRaw);
+        const isLeftArm = bowlStyleRaw.toLowerCase().includes('left');
+        const isLegSpin = bowlStyleRaw.toLowerCase().includes('leg') || bowlStyleRaw.toLowerCase().includes('wrist') || bowlStyleRaw.toLowerCase().includes('chinaman');
+        const styleTag = `${bowlStyleRaw} vs ${batHand}`;
+
+        let edge = 50 + ((batter?.battingRating ?? 70) - (bowler?.bowlingRating ?? 70)) * 0.55;
+        if (match.pitchType === 'batting') edge += 6;
+        if (match.pitchType === 'bowling' && !isSpin) edge -= 7;
+        if (match.pitchType === 'spin' && isSpin) edge -= 9;
+        if (phaseLabel === 'Death Overs') edge += (batter?.battingRating ?? 70) >= 82 ? 5 : -4;
+        if (isSpin && !isLeftArm && !isLegSpin && batHand === 'LHB') edge -= 6; // Off-spin vs LHB
+        if (isSpin && isLeftArm && batHand === 'RHB') edge -= 5; // SLA vs RHB
+        if (isLegSpin && batHand === 'RHB') edge -= 4; // Leg-spin turning away from RHB
+        if (!isSpin && isLeftArm && batHand === 'RHB') edge -= 4; // Left-arm pace angle into RHB
+
+        if (tournSplit.balls >= 3) {
+          if (tournSplit.wickets > 0) edge -= Math.min(18, tournSplit.wickets * 8);
+          if (tournSplit.sr >= 155) edge += 10;
+          else if (tournSplit.sr >= 130) edge += 4;
+          else if (tournSplit.sr < 100) edge -= 7;
+        }
+        const batterEdgePct = Math.round(Math.max(15, Math.min(85, edge)));
+        const verdict =
+          batterEdgePct >= 66
+            ? 'Strong Batter Edge'
+            : batterEdgePct >= 56
+              ? 'Slight Batter Edge'
+              : batterEdgePct <= 34
+                ? 'Strong Bowler Edge'
+                : batterEdgePct <= 44
+                  ? 'Slight Bowler Edge'
+                  : 'Even Contest';
+
+        let insight = '';
+        if (tournSplit.wickets >= 2) {
+          insight = `${bowler?.name ?? 'Bowler'} has dismissed ${batter?.name ?? 'batter'} ${tournSplit.wickets}× in ${tournSplit.balls} balls this tournament.`;
+        } else if (tournSplit.wickets === 1 && tournSplit.balls <= 18) {
+          insight = `Wicket threat: struck once in ${tournSplit.balls} balls (${tournSplit.dotPct}% dots).`;
+        } else if (tournSplit.balls >= 6 && tournSplit.sr >= 150) {
+          insight = `${batter?.name ?? 'Batter'} dominates this matchup at SR ${tournSplit.sr} (${tournSplit.fours}×4, ${tournSplit.sixes}×6).`;
+        } else if (tournSplit.balls >= 4 && tournSplit.dotPct >= 50) {
+          insight = `Squeeze active: ${tournSplit.dotPct}% dot balls in this tournament battle.`;
+        } else if (match.pitchType === 'spin' && isSpin) {
+          insight = `Spin-friendly surface gives ${bowler?.name ?? 'the spinner'} extra grip against ${batHand}.`;
+        } else if (phaseLabel === 'Death Overs') {
+          insight = `High-leverage ${phaseLabel} duel — boundaries vs yorker execution.`;
+        } else {
+          insight = `${styleTag} in the ${phaseLabel} · ${verdict.toLowerCase()}.`;
+        }
+
+        headToHead.push({
+          batterId: bInfo.id,
+          bowlerId,
+          isStriker: bInfo.isStriker,
+          phaseLabel,
+          styleTag,
+          batterEdgePct,
+          verdict,
+          insight,
+          today: todaySplit,
+          tournament: tournSplit,
+          batterForm: {
+            tournamentRuns: btRuns,
+            tournamentBalls: btBalls,
+            tournamentSr: btSr,
+            tournamentMatches: btMatches,
+            careerRuns: batter?.historicalRuns ?? 0,
+            careerSr: batter?.historicalSr ?? 0,
+          },
+          bowlerForm: {
+            tournamentWickets: bwWkts,
+            tournamentBalls: bwBalls,
+            tournamentEcon: bwEcon,
+            tournamentMatches: bwMatches,
+            careerWickets: bowler?.historicalWickets ?? 0,
+            careerEcon: bowler?.historicalEcon ?? 0,
+          },
+        });
+      }
+    }
+  }
 
   let playerOfMatch: {
     player: typeof players.$inferSelect;
@@ -191,6 +442,7 @@ export async function getFullMatchDetail(matchId: number) {
     lineups,
     deliveries,
     stats,
+    headToHead,
     homeSquad,
     awaySquad,
     playerOfMatch,
@@ -682,6 +934,9 @@ export async function useImpactPlayer(matchId: number, teamId: number, playerOut
     if (!match || match.status !== 'in_progress' || !match.liveState) {
       throw new Error('Impact Player can only be used during a live match.');
     }
+    if (playerOutId === playerInId) {
+      throw new Error('Please choose two different players for Impact Player substitution.');
+    }
     const [t] = await tx
       .select({ impactPlayerEnabled: tournaments.impactPlayerEnabled })
       .from(tournaments)
@@ -702,35 +957,118 @@ export async function useImpactPlayer(matchId: number, teamId: number, playerOut
       .where(and(eq(matchLineups.matchId, matchId), eq(matchLineups.teamId, teamId)))
       .limit(1);
     if (!lineup) throw new Error('Lineup not found.');
+
+    if (!lineup.playingXiIds.includes(playerOutId)) {
+      throw new Error('Player to replace must be in your Playing XI.');
+    }
+    if (lineup.playingXiIds.includes(playerInId)) {
+      throw new Error('Incoming Impact Player is already in your Playing XI.');
+    }
+
+    // Load full squad for this team so overseas/role checks & bench fallback work accurately
+    const squadRows = await tx
+      .select({ player: players })
+      .from(tournamentSquadPlayers)
+      .innerJoin(players, eq(tournamentSquadPlayers.playerId, players.id))
+      .where(
+        and(
+          eq(tournamentSquadPlayers.tournamentId, match.tournamentId),
+          eq(tournamentSquadPlayers.teamId, teamId),
+        ),
+      );
+    const squadMap = new Map(squadRows.map((r) => [r.player.id, r.player]));
+    const playerIn = squadMap.get(playerInId);
+    const playerOut = squadMap.get(playerOutId);
+    if (!playerIn || !playerOut) {
+      throw new Error('Both players must belong to your franchise squad.');
+    }
+
+    // Nominated pool takes priority; fall back to any bench squad player if no pool was nominated
     const pool = lineup.impactPoolIds?.length
       ? lineup.impactPoolIds
       : lineup.impactPlayerId
         ? [lineup.impactPlayerId]
         : [];
-    if (!pool.includes(playerInId)) {
+    if (pool.length > 0 && !pool.includes(playerInId)) {
       throw new Error('Selected player is not in your submitted Impact Player contenders.');
     }
-    if (!lineup.playingXiIds.includes(playerOutId)) {
-      throw new Error('Player to replace must be in your Playing XI.');
+
+    // Real IPL rule: Max 4 overseas players allowed in the Playing XI after substitution
+    const overseasAfterSwap = lineup.playingXiIds
+      .map((id) => (id === playerOutId ? playerInId : id))
+      .filter((id) => squadMap.get(id)?.isOverseas).length;
+    if (overseasAfterSwap > 4) {
+      throw new Error(
+        `Cannot bring in overseas player ${playerIn.name} for domestic player ${playerOut.name} (would exceed 4 overseas players in XI). Replace an overseas player instead.`,
+      );
     }
+
+    // Protect match scorecard & state integrity
     if (state.dismissedIds.includes(playerOutId)) {
       throw new Error('Cannot replace a batter who has already been dismissed.');
     }
+    if (state.strikerId === playerOutId || state.nonStrikerId === playerOutId) {
+      throw new Error('Cannot replace a batter who is currently batting at the crease.');
+    }
+    const outBatStat = state.battingStats[String(playerOutId)];
+    if (outBatStat && outBatStat.balls > 0) {
+      throw new Error('Cannot replace a batter who has already faced a delivery in this match.');
+    }
+    if (state.currentBowlerId === playerOutId && state.currentOverBalls.length > 0) {
+      throw new Error('Cannot replace a bowler in the middle of an over. Wait until the over finishes.');
+    }
 
     const nextXi = lineup.playingXiIds.map((id) => (id === playerOutId ? playerInId : id));
+    const nextCaptainId = lineup.captainId === playerOutId ? playerInId : lineup.captainId;
+    const nextKeeperId =
+      lineup.keeperId === playerOutId
+        ? (playerIn.role === 'wicketkeeper'
+            ? playerInId
+            : nextXi.find((id) => squadMap.get(id)?.role === 'wicketkeeper') ?? playerInId)
+        : lineup.keeperId;
+
     await tx
       .update(matchLineups)
-      .set({ playingXiIds: nextXi, impactPlayerId: playerInId })
+      .set({
+        playingXiIds: nextXi,
+        captainId: nextCaptainId,
+        keeperId: nextKeeperId,
+        impactPlayerId: playerInId,
+      })
       .where(eq(matchLineups.id, lineup.id));
 
     state.impactUsedByTeam = { ...(state.impactUsedByTeam ?? {}), [String(teamId)]: playerInId };
-    if (state.strikerId === playerOutId) state.strikerId = playerInId;
-    if (state.nonStrikerId === playerOutId) state.nonStrikerId = playerInId;
-    if (state.currentBowlerId === playerOutId) state.currentBowlerId = playerInId;
+    state.impactOutByTeam = { ...(state.impactOutByTeam ?? {}), [String(teamId)]: playerOutId };
 
-    const allP = await tx.select().from(players);
-    const pMap = new Map(allP.map((p) => [p.id, p]));
-    state.lastEventText = `IMPACT SUB: ${pMap.get(playerInId)?.name ?? 'Sub'} replaces ${pMap.get(playerOutId)?.name ?? 'Player'}!`;
+    // Keep batting order in sync
+    if (state.battingOrderByTeam?.[String(teamId)]) {
+      state.battingOrderByTeam[String(teamId)] = state.battingOrderByTeam[String(teamId)].map((id) =>
+        id === playerOutId ? playerInId : id,
+      );
+    }
+
+    // Replace in current bowler slot only if before over starts
+    if (state.currentBowlerId === playerOutId && state.currentOverBalls.length === 0) {
+      state.currentBowlerId = playerInId;
+      ensureBowlerStatEntry(state, playerInId);
+    }
+
+    // Replace in any pending batter/bowler decision eligible list
+    if (state.pendingDecision?.teamId === teamId && Array.isArray(state.pendingDecision.eligiblePlayerIds)) {
+      state.pendingDecision.eligiblePlayerIds = state.pendingDecision.eligiblePlayerIds.map((id) =>
+        id === playerOutId ? playerInId : id,
+      );
+    }
+
+    const roleLabel =
+      playerIn.role === 'all_rounder'
+        ? 'All-Rounder'
+        : playerIn.role === 'wicketkeeper'
+          ? 'WK'
+          : playerIn.role === 'bowler'
+            ? 'Bowler'
+            : 'Batter';
+    state.lastEventText = `IMPACT SUB (${roleLabel}): ${playerIn.name} replaces ${playerOut.name}!`;
 
     await tx.update(matches).set({ liveState: state, updatedAt: new Date() }).where(eq(matches.id, matchId));
   });
@@ -1428,6 +1766,7 @@ export async function stepOneDelivery(
           superOverRound: state.superOverRound,
         });
         nextState.autoSimTeams = { ...(state.autoSimTeams ?? {}) };
+        nextState.impactOutByTeam = { ...(state.impactOutByTeam ?? {}) };
         const aiField = chooseAiFieldSetting({
           currentOver: 0,
           oversLimit: nextInnings >= 3 ? 1 : match.oversLimit,
@@ -1507,6 +1846,7 @@ export async function stepOneDelivery(
           impactUsedByTeam: state.impactUsedByTeam,
           superOverRound: state.superOverRound + 1,
         });
+        soState.impactOutByTeam = { ...(state.impactOutByTeam ?? {}) };
         soState.lastEventText = 'SCORES LEVEL! Match heads to a Super Over!';
         await tx
           .update(matches)

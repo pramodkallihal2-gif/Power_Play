@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
+import { Clock } from 'lucide-react';
 import { apiJson } from '../lib/firebase.ts';
 import { formatCurrencyLakhs, formatRole } from '../lib/format.ts';
 import { FranchiseBadge } from './FranchiseBadge.tsx';
-import type { Player, TeamWithFranchise, Tournament } from '../types/app.ts';
+import type { Player, TakeoverReminderState, TeamWithFranchise, Tournament } from '../types/app.ts';
 
 interface RetentionPanelProps {
   tournamentId: number;
@@ -16,10 +17,12 @@ export function RetentionPanel({ tournamentId, onUpdated }: RetentionPanelProps)
     eligiblePlayers: Player[];
     teams: TeamWithFranchise[];
     retained: Array<{ squad: { teamId: number; playerId: number; priceLakhs: number }; player: Player }>;
+    takeoverReminders?: TakeoverReminderState[];
   } | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const load = () => {
     apiJson<NonNullable<typeof data>>(`/api/tournaments/${tournamentId}/retention`)
@@ -29,6 +32,12 @@ export function RetentionPanel({ tournamentId, onUpdated }: RetentionPanelProps)
 
   useEffect(() => {
     load();
+    const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const poll = window.setInterval(load, 5000);
+    return () => {
+      window.clearInterval(tick);
+      window.clearInterval(poll);
+    };
   }, [tournamentId]);
 
   if (!data) {
@@ -97,19 +106,67 @@ export function RetentionPanel({ tournamentId, onUpdated }: RetentionPanelProps)
 
       {error && <div className="p-3.5 rounded-lg bg-red-500/12 border border-red-500/35 text-sm text-red-400">{error}</div>}
 
+      {/* Pure In-Web 20s Reminder before AI takes over Retention ONLY */}
+      {(() => {
+        const reminders = data.takeoverReminders ?? [];
+        if (reminders.length === 0) return null;
+        return (
+          <div className="space-y-2">
+            {reminders.map((r) => {
+              const secsLeft = Math.max(0, Math.ceil((r.takeoverAt - nowMs) / 1000));
+              const isMine = myTeam?.team.id === r.teamId;
+              return (
+                <div
+                  key={r.key}
+                  className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-400/40 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100"
+                >
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-amber-300 shrink-0" />
+                    <span>
+                      <span className="font-bold text-amber-200">{r.franchiseCode}:</span>{' '}
+                      {r.status === 'warning'
+                        ? `In-web reminder active — AI takes over retention in ${secsLeft}s if owner doesn't respond (Retention only, not matches).`
+                        : '20s elapsed with no response — AI is taking over retention lock.'}
+                    </span>
+                  </div>
+                  {isMine && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await apiJson(`/api/tournaments/${tournamentId}/retention/respond`, { method: 'POST' });
+                        load();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                    >
+                      I&apos;m Here — Cancel AI
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* Franchise Retention Status Row */}
       <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
         <h3 className="text-sm font-semibold text-slate-100 mb-3">All Franchises Status</h3>
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           {teams.map((t) => {
             const count = retained.filter((r) => r.squad.teamId === t.team.id).length;
+            const rem = (data.takeoverReminders ?? []).find((r) => r.teamId === t.team.id);
+            const secsLeft = rem ? Math.max(0, Math.ceil((rem.takeoverAt - nowMs) / 1000)) : 0;
             return (
               <div key={t.team.id} className="p-3 rounded-lg border border-cyan-500/20 flex items-center gap-2.5">
                 <FranchiseBadge code={t.franchise.code} primaryColor={t.franchise.primaryColor} textColor={t.franchise.textColor} size="sm" />
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-slate-100 truncate">{t.franchise.code} {t.team.isAi ? '(AI)' : ''}</p>
                   <p className="text-[11px] text-slate-400 tabular-nums">
-                    {t.team.retentionConfirmed ? `Locked · ${count} kept` : 'Pending'}
+                    {t.team.retentionConfirmed
+                      ? `Locked · ${count} kept`
+                      : rem
+                        ? `Alert sent · ${secsLeft}s`
+                        : 'Pending'}
                   </p>
                 </div>
               </div>

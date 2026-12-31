@@ -17,7 +17,12 @@ interface VoicePeer {
 
 const clients = new Set<ClientMeta>();
 const roomPresence = new Map<string, Set<number>>(); // room -> set of userIds
+const roomLastSeen = new Map<string, number>(); // `${room}:${userId}` -> timestamp ms
 const voiceRooms = new Map<string, Map<number, VoicePeer>>(); // voiceRoom -> (userId -> VoicePeer)
+
+function touchRoomSeen(room: string, userId: number): void {
+  roomLastSeen.set(`${room}:${userId}`, Date.now());
+}
 
 function broadcastVoiceParticipants(room: string): void {
   const peers = voiceRooms.get(room);
@@ -102,6 +107,7 @@ export function initWebSocketServer(server: Server): WebSocketServer {
             meta.userId = msg.userId;
             if (!roomPresence.has(msg.room)) roomPresence.set(msg.room, new Set());
             roomPresence.get(msg.room)!.add(msg.userId);
+            touchRoomSeen(msg.room, msg.userId);
             broadcastRoom(msg.room, 'presence', {
               onlineUserIds: Array.from(roomPresence.get(msg.room)!),
             });
@@ -135,6 +141,7 @@ export function initWebSocketServer(server: Server): WebSocketServer {
           const peers = voiceRooms.get(msg.room)!;
           peers.set(msg.userId, { ws, userId: msg.userId, displayName, muted });
           meta.voiceRooms.add(msg.room);
+          touchRoomSeen(msg.room, msg.userId);
 
           // Notify existing peers so they can establish WebRTC connections
           const joinFrame = JSON.stringify({
@@ -209,6 +216,10 @@ export function initWebSocketServer(server: Server): WebSocketServer {
             );
           }
         } else if (msg.type === 'ping') {
+          if (meta.userId !== undefined) {
+            for (const room of meta.rooms) touchRoomSeen(room, meta.userId);
+            for (const vRoom of meta.voiceRooms) touchRoomSeen(vRoom, meta.userId);
+          }
           ws.send(JSON.stringify({ type: 'pong' }));
         }
       } catch {
@@ -219,10 +230,12 @@ export function initWebSocketServer(server: Server): WebSocketServer {
     ws.on('close', () => {
       clients.delete(meta);
       for (const vRoom of Array.from(meta.voiceRooms)) {
+        if (meta.userId !== undefined) touchRoomSeen(vRoom, meta.userId);
         removeUserFromVoiceRoom(meta, vRoom);
       }
       if (meta.userId !== undefined) {
         for (const room of meta.rooms) {
+          touchRoomSeen(room, meta.userId);
           const stillHere = Array.from(clients).some(
             (c) => c.userId === meta.userId && c.rooms.has(room),
           );
@@ -296,4 +309,26 @@ export function getGlobalOnlineUserIds(): number[] {
 
 export function getGlobalOnlineUserCount(): number {
   return getGlobalOnlineUserIds().length;
+}
+
+export function isUserPresentInTournament(
+  tournamentId: number,
+  userId: number,
+  graceMs = 15000,
+): boolean {
+  const rooms = [
+    `tournament:${tournamentId}`,
+    `voice:tournament:${tournamentId}`,
+    `voice:auction:${tournamentId}`,
+  ];
+  for (const r of rooms) {
+    if (roomPresence.get(r)?.has(userId)) return true;
+    if (voiceRooms.get(r)?.has(userId)) return true;
+  }
+  const now = Date.now();
+  for (const r of rooms) {
+    const seen = roomLastSeen.get(`${r}:${userId}`);
+    if (seen && now - seen <= graceMs) return true;
+  }
+  return false;
 }

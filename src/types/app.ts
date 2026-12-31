@@ -6,6 +6,8 @@ export interface DbUser {
   displayName: string;
   avatarUrl: string | null;
   bio: string;
+  whatsappPhone?: string;
+  ntfyTopic?: string;
   role: string;
   totalPlaySeconds?: number;
   lastActiveAt?: string;
@@ -187,6 +189,7 @@ export interface MatchLiveState {
   };
   autoSimTeams?: Record<string, boolean>;
   impactUsedByTeam?: Record<string, number | null>;
+  impactOutByTeam?: Record<string, number | null>;
   dismissedIds: number[];
   usedBatterIds: number[];
   bowlerBallsMap: Record<string, number>;
@@ -247,6 +250,48 @@ export interface MatchDelivery {
   bowlerId: number;
 }
 
+export interface MatchH2hSplit {
+  runs: number;
+  balls: number;
+  fours: number;
+  sixes: number;
+  dots: number;
+  wickets: number;
+  sr: number;
+  dotPct: number;
+  avg: number | null;
+  recentBalls: string[];
+}
+
+export interface MatchHeadToHeadEntry {
+  batterId: number;
+  bowlerId: number;
+  isStriker: boolean;
+  phaseLabel: string;
+  styleTag: string;
+  batterEdgePct: number;
+  verdict: string;
+  insight: string;
+  today: MatchH2hSplit;
+  tournament: MatchH2hSplit & { matchesFaced: number };
+  batterForm: {
+    tournamentRuns: number;
+    tournamentBalls: number;
+    tournamentSr: number;
+    tournamentMatches: number;
+    careerRuns: number;
+    careerSr: number;
+  };
+  bowlerForm: {
+    tournamentWickets: number;
+    tournamentBalls: number;
+    tournamentEcon: number;
+    tournamentMatches: number;
+    careerWickets: number;
+    careerEcon: number;
+  };
+}
+
 export interface AuctionSnapshot {
   state: {
     id: number;
@@ -268,6 +313,8 @@ export interface AuctionSnapshot {
   blockSummary?: Array<{ name: string; count: number }>;
   poolScope?: 'human_only_released' | 'full_pool';
   participatingFranchiseCodes?: string[];
+  autoAiProxyTeamIds?: number[];
+  takeoverReminders?: TakeoverReminderState[];
   recentBids: Array<{
     id: number;
     playerId: number;
@@ -318,6 +365,29 @@ export interface AuctionSnapshot {
     contenderTeamIds?: number[];
     contenderCount?: number;
   }>;
+}
+
+export interface TakeoverReminderState {
+  key: string;
+  tournamentId: number;
+  teamId: number;
+  ownerUserId: number | null;
+  franchiseCode: string;
+  phase: 'retention' | 'auction';
+  status: 'warning' | 'ai_active';
+  warnedAt: number;
+  takeoverAt: number;
+  whatsappStatus: 'sent_api' | 'manual_link' | 'no_phone';
+  whatsappUrl: string;
+  phoneMasked: string;
+  emailStatus?: 'sent_api' | 'manual_link' | 'no_email';
+  mailtoUrl?: string;
+  emailMasked?: string;
+  ntfyStatus?: 'sent_free' | 'not_configured' | 'failed';
+  ntfyUrl?: string;
+  channelsSent?: string[];
+  message: string;
+  provider?: string;
 }
 
 export interface PlayerTrade {

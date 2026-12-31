@@ -15,10 +15,56 @@ import { isSpinBowler } from './cricket-engine.ts';
 import { isSpinStyle, nextBidIncrementLakhs } from '../lib/format.ts';
 import { getAuctionBlock, getAuctionBlockRank } from '../lib/auction-blocks.ts';
 import { broadcastRoom, broadcastUser } from './ws-hub.ts';
+import {
+  clearTournamentPhaseReminders,
+  getReminderForTeam,
+  isOwnerRecentlyHttpActive,
+  listRemindersForTournament,
+  markOwnerResponded,
+  syncPhaseTakeoverState,
+} from './takeover-reminder-service.ts';
 import { generateLeagueFixtures } from './schedule-service.ts';
 
 const resolvingAuctions = new Set<number>();
 const fastForwardingAuctions = new Set<number>();
+const lastProxyCheckAt = new Map<number, number>(); // tournamentId -> ms
+const lastProxySignature = new Map<number, string>(); // tournamentId -> sorted csv state
+
+function markAuctionOwnerActive(tournamentId: number, teamId: number): void {
+  markOwnerResponded('auction', tournamentId, teamId);
+}
+
+/**
+ * Returns ONLY human-owned teams whose owner was sent a WhatsApp reminder
+ * and failed to respond within 20 seconds (status === 'ai_active').
+ * Strictly applies to AUCTION ONLY (never matches).
+ */
+function getUnavailableHumanAuctionTeamIds(
+  tournamentId: number,
+  teamRows: Array<{ id: number; isAi: boolean; aiTakeoverActive: boolean; ownerUserId: number | null }>,
+): Set<number> {
+  const away = new Set<number>();
+  for (const t of teamRows) {
+    if (t.isAi || t.aiTakeoverActive) continue;
+    if (t.ownerUserId === null) {
+      away.add(t.id);
+      continue;
+    }
+    if (isOwnerRecentlyHttpActive('auction', tournamentId, t.id)) continue;
+    const rec = getReminderForTeam('auction', tournamentId, t.id);
+    if (rec && rec.status === 'ai_active') {
+      away.add(t.id);
+    }
+  }
+  return away;
+}
+
+function isEffectiveAuctionAi(
+  t: { id: number; isAi: boolean; aiTakeoverActive: boolean },
+  unavailableTeamIds: Set<number>,
+): boolean {
+  return t.isAi || t.aiTakeoverActive || unavailableTeamIds.has(t.id);
+}
 
 async function waitForResolutionSlot(tournamentId: number, maxWaitMs = 1500): Promise<boolean> {
   const start = Date.now();
@@ -164,11 +210,22 @@ export async function getAuctionSnapshot(tournamentId: number) {
     .limit(1);
 
   const participatingTeams = await db
-    .select({ teamId: tournamentTeams.id, code: franchises.code })
+    .select({
+      teamId: tournamentTeams.id,
+      id: tournamentTeams.id,
+      code: franchises.code,
+      isAi: tournamentTeams.isAi,
+      aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+      ownerUserId: tournamentTeams.ownerUserId,
+    })
     .from(tournamentTeams)
     .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
     .where(eq(tournamentTeams.tournamentId, tournamentId));
   const participatingFranchiseCodes = participatingTeams.map((t) => t.code);
+  const autoAiProxyTeamIds = Array.from(
+    getUnavailableHumanAuctionTeamIds(tournamentId, participatingTeams),
+  );
+  const takeoverReminders = listRemindersForTournament('auction', tournamentId);
   const poolScope: 'human_only_released' | 'full_pool' =
     tournamentRow && tournamentRow.aiFillEmptyTeams === false ? 'human_only_released' : 'full_pool';
 
@@ -361,6 +418,8 @@ export async function getAuctionSnapshot(tournamentId: number) {
     blockSummary,
     poolScope,
     participatingFranchiseCodes,
+    autoAiProxyTeamIds,
+    takeoverReminders,
     recentBids,
     currentLotContenders,
     currentLotBids: currentLotBids.filter((b) => b.eventType === 'bid').slice(0, 12),
@@ -425,6 +484,7 @@ export async function placeAuctionBid(
   if (fastForwardingAuctions.has(tournamentId)) {
     throw new Error('Host is skipping lots — please wait a moment and bid on the new player.');
   }
+  markAuctionOwnerActive(tournamentId, teamId);
 
   const res = await db.transaction(async (tx) => {
     const [tournament] = await tx
@@ -623,7 +683,11 @@ export async function resolveAiBiddingWar(
 
   const market = await buildAuctionMarketContext(state);
   const teamSnapshots = await getTeamAiSnapshot(tournamentId, tournament);
-  const aiTeams = teamSnapshots.filter((t) => t.row.isAi || t.row.aiTakeoverActive);
+  const unavailableTeamIds = getUnavailableHumanAuctionTeamIds(
+    tournamentId,
+    teamSnapshots.map((t) => t.row),
+  );
+  const aiTeams = teamSnapshots.filter((t) => isEffectiveAuctionAi(t.row, unavailableTeamIds));
   if (aiTeams.length === 0) {
     return {
       bidderChanged: false,
@@ -773,7 +837,11 @@ export async function resolveAiBiddingWar(
   };
 }
 
-export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3): Promise<number> {
+export async function runAiBidsForCurrentLot(
+  tournamentId: number,
+  maxRounds = 3,
+  opts: { onlyTeamIds?: Set<number> } = {},
+): Promise<number> {
   let bidsPlaced = 0;
   for (let round = 0; round < maxRounds; round++) {
     const [tournament] = await db
@@ -800,9 +868,14 @@ export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3
     const market = await buildAuctionMarketContext(state);
 
     const teamSnapshots = await getTeamAiSnapshot(tournamentId, tournament);
+    const unavailableTeamIds = getUnavailableHumanAuctionTeamIds(
+      tournamentId,
+      teamSnapshots.map((t) => t.row),
+    );
     const aiTeams = teamSnapshots.filter(
       (t) =>
-        (t.row.isAi || t.row.aiTakeoverActive) &&
+        isEffectiveAuctionAi(t.row, unavailableTeamIds) &&
+        (!opts.onlyTeamIds || opts.onlyTeamIds.has(t.row.id)) &&
         !state.passedTeamIds.includes(t.row.id) &&
         t.row.id !== state.currentBidderTeamId,
     );
@@ -868,6 +941,7 @@ export async function runAiBidsForCurrentLot(tournamentId: number, maxRounds = 3
 }
 
 export async function passAuctionLot(tournamentId: number, teamId: number): Promise<void> {
+  markAuctionOwnerActive(tournamentId, teamId);
   let allActiveHumansPassed = false;
   let humanLeads = false;
   let hasAiTeams = false;
@@ -923,7 +997,8 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
       .select()
       .from(tournamentTeams)
       .where(eq(tournamentTeams.tournamentId, tournamentId));
-    hasAiTeams = allTeams.some((t) => t.isAi || t.aiTakeoverActive);
+    const unavailableTeamIds = getUnavailableHumanAuctionTeamIds(tournamentId, allTeams);
+    hasAiTeams = allTeams.some((t) => isEffectiveAuctionAi(t, unavailableTeamIds));
 
     const squadRows = await tx
       .select({ teamId: tournamentSquadPlayers.teamId, isOverseas: players.isOverseas })
@@ -943,7 +1018,7 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
         ? player.basePriceLakhs
         : state.currentBidLakhs + nextBidIncrementLakhs(state.currentBidLakhs);
 
-    const activeHumans = allTeams.filter((t) => !t.isAi && !t.aiTakeoverActive);
+    const activeHumans = allTeams.filter((t) => !isEffectiveAuctionAi(t, unavailableTeamIds));
     const remainingEligibleHumans = activeHumans.filter((t) => {
       if (updatedPassed.includes(t.id) || t.id === state.currentBidderTeamId) return false;
       const sz = squadSizeMap.get(t.id) ?? 0;
@@ -959,7 +1034,7 @@ export async function passAuctionLot(tournamentId: number, teamId: number): Prom
       const leaderTeam = state.currentBidderTeamId
         ? allTeams.find((t) => t.id === state.currentBidderTeamId)
         : null;
-      humanLeads = Boolean(leaderTeam && !leaderTeam.isAi && !leaderTeam.aiTakeoverActive);
+      humanLeads = Boolean(leaderTeam && !isEffectiveAuctionAi(leaderTeam, unavailableTeamIds));
     }
   });
 
@@ -1179,21 +1254,98 @@ export async function resolveCurrentAuctionLot(tournamentId: number, opts: Resol
 }
 
 export async function sweepExpiredAuctionLots(): Promise<number> {
-  const expired = await db
-    .select({ tournamentId: auctionStates.tournamentId })
+  const now = Date.now();
+  const activeAuctions = await db
+    .select({
+      tournamentId: auctionStates.tournamentId,
+      timerEndsAt: auctionStates.timerEndsAt,
+      updatedAt: auctionStates.updatedAt,
+      currentPlayerId: auctionStates.currentPlayerId,
+    })
     .from(auctionStates)
-    .where(and(eq(auctionStates.status, 'active'), lte(auctionStates.timerEndsAt, new Date())));
+    .where(eq(auctionStates.status, 'active'));
+
   let hammered = 0;
-  for (const row of expired) {
+  for (const row of activeAuctions) {
     if (fastForwardingAuctions.has(row.tournamentId)) continue;
+
+    // Settle expired lots first
+    if (row.timerEndsAt && row.timerEndsAt.getTime() <= now) {
+      try {
+        const res = await resolveCurrentAuctionLot(row.tournamentId, {
+          onlyIfExpired: true,
+          skipAiCheck: true,
+        });
+        if (!res.skipped) hammered++;
+      } catch {
+        // Keep sweeping other auctions even if one fails transiently
+      }
+      continue;
+    }
+
+    // Check auction-only 20s WhatsApp reminder -> auto-AI takeover for unavailable human owners
+    if (!row.currentPlayerId) continue;
+    const prevCheck = lastProxyCheckAt.get(row.tournamentId) ?? 0;
+    if (now - prevCheck < 2500) continue;
+    lastProxyCheckAt.set(row.tournamentId, now);
+
     try {
-      const res = await resolveCurrentAuctionLot(row.tournamentId, {
-        onlyIfExpired: true,
-        skipAiCheck: true,
-      });
-      if (!res.skipped) hammered++;
+      const [tRow] = await db
+        .select({ name: tournaments.name })
+        .from(tournaments)
+        .where(eq(tournaments.id, row.tournamentId))
+        .limit(1);
+      const teamRows = await db
+        .select({
+          id: tournamentTeams.id,
+          isAi: tournamentTeams.isAi,
+          aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+          ownerUserId: tournamentTeams.ownerUserId,
+          franchiseCode: franchises.code,
+        })
+        .from(tournamentTeams)
+        .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+        .where(eq(tournamentTeams.tournamentId, row.tournamentId));
+
+      const { aiTakeoverTeamIds: unavailableSet, changed, activeReminders } =
+        await syncPhaseTakeoverState({
+          phase: 'auction',
+          tournamentId: row.tournamentId,
+          tournamentName: tRow?.name ?? `Tournament #${row.tournamentId}`,
+          teamRows: teamRows.map((tr) => ({
+            ...tr,
+            needsAction: true,
+          })),
+        });
+
+      const sig = activeReminders
+        .map((r) => `${r.teamId}:${r.status}`)
+        .sort()
+        .join(',');
+      const prevSig = lastProxySignature.get(row.tournamentId);
+      let shouldBroadcast = changed;
+      if (prevSig !== undefined && prevSig !== sig) {
+        shouldBroadcast = true;
+      }
+      lastProxySignature.set(row.tournamentId, sig);
+
+      // Only let away-human AI proxy step in AFTER the 20s WhatsApp reminder expires AND >= 4s on current lot
+      const msSinceUpdate = row.updatedAt ? now - row.updatedAt.getTime() : 9999;
+      if (unavailableSet.size > 0 && msSinceUpdate >= 4000) {
+        const placed = await runAiBidsForCurrentLot(row.tournamentId, 1, {
+          onlyTeamIds: unavailableSet,
+        });
+        if (placed > 0) shouldBroadcast = true;
+      }
+
+      if (shouldBroadcast) {
+        broadcastRoom(`tournament:${row.tournamentId}`, 'auction_update', {
+          tournamentId: row.tournamentId,
+          event: 'proxy_sync',
+        });
+      }
     } catch {
-      // Keep sweeping other auctions even if one fails transiently
+      // Non-fatal proxy check error
     }
   }
   return hammered;
@@ -1293,6 +1445,7 @@ export async function fastForwardAuctionAi(tournamentId: number, maxLots = 15): 
 }
 
 export async function completeAuctionAndScheduleLeague(tournamentId: number): Promise<void> {
+  clearTournamentPhaseReminders('auction', tournamentId);
   await db.transaction(async (tx) => {
     const [tournament] = await tx
       .select()

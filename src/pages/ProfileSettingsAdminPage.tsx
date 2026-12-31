@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Download, FileText } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiJson, authFetch } from '../lib/firebase.ts';
+import { CustomAudioManager } from '../components/CustomAudioManager.tsx';
 import type { ChampionshipAwards, Tournament } from '../types/app.ts';
 
 export function ProfilePage() {
@@ -77,6 +78,14 @@ export function ProfilePage() {
           className="w-full px-3 py-2 text-sm font-mono border border-slate-700 rounded-lg"
         />
       </div>
+      <div className="p-4 rounded-xl bg-[#0F192D]/80 border border-cyan-500/20 space-y-1.5">
+        <p className="text-xs font-bold text-cyan-200 uppercase tracking-wide">
+          In-Web 20s Reminder (Retention &amp; Auction Only)
+        </p>
+        <p className="text-[11px] text-slate-400">
+          When you are away during <strong>Retention</strong> or <strong>Auction</strong>, the app displays a live <strong>20-second in-web reminder</strong> before AI temporarily steps in. No external messaging API is used, and live matches are never auto-taken over.
+        </p>
+      </div>
       <div>
         <label className="block text-xs font-medium text-slate-300 mb-1">Bio</label>
         <textarea
@@ -114,6 +123,8 @@ export function SettingsPage() {
     );
   }
 
+  const isAdmin = dbUser.role === 'admin';
+
   const submitReport = async (e: FormEvent) => {
     e.preventDefault();
     setReportStatus(null);
@@ -136,6 +147,8 @@ export function SettingsPage() {
 
   return (
     <div className="max-w-xl space-y-6">
+      <CustomAudioManager isAdmin={isAdmin} variant="settings" />
+
       <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-6 space-y-4">
         <h2 className="text-lg font-bold text-slate-100">Submit a Moderation Report</h2>
         <form onSubmit={submitReport} className="space-y-3">
@@ -574,6 +587,9 @@ export function AdminPage() {
       {adminMsg && (
         <div className="p-3.5 rounded-lg bg-slate-700/90 text-white text-xs font-medium">{adminMsg}</div>
       )}
+
+      {/* Global Victory & Losing Match Audio Uploader inside Administration */}
+      <CustomAudioManager isAdmin variant="admin" />
 
       {loadError && (
         <div className="p-4 rounded-xl bg-red-500/12 border border-red-500/40 flex flex-wrap items-center justify-between gap-3 text-xs text-red-300">

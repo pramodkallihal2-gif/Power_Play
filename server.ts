@@ -8,7 +8,7 @@ import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 
-import { db } from './src/db/index.ts';
+import { db, pool } from './src/db/index.ts';
 import {
   auctionStates,
   franchises,
@@ -29,6 +29,14 @@ import { requireAuth, optionalAuth, requireAdmin, type AuthRequest } from './src
 import { ensureSeedData } from './src/server/seed-db.ts';
 import { broadcastRoom, broadcastRoomToUsers, broadcastUser, getGlobalOnlineUserCount, getGlobalOnlineUserIds, getRoomOnlineUsers, initWebSocketServer } from './src/server/ws-hub.ts';
 import { selectAiRetentions } from './src/server/ai-manager.ts';
+import { ensureExtraSchema } from './src/server/whatsapp-service.ts';
+import {
+  clearTournamentPhaseReminders,
+  listRemindersForTournament,
+  markOwnerResponded,
+  sweepRetentionTakeovers,
+  triggerWhatsappTakeoverReminder,
+} from './src/server/takeover-reminder-service.ts';
 import {
   completeAuctionAndScheduleLeague,
   fastForwardAuctionAi,
@@ -83,6 +91,171 @@ function parseId(val: string): number | null {
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+// ========================
+// CUSTOM VICTORY / LOSING AUDIO & WINNER GLIMPSE MEDIA
+// ========================
+const ALLOWED_AUDIO_KINDS = new Set(['victory_anthem', 'defeat_sting', 'winner_glimpse']);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/webm',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/aac',
+]);
+const ALLOWED_GLIMPSE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+  'video/webm',
+]);
+
+app.get('/api/audio/meta', async (_req, res) => {
+  try {
+    await ensureExtraSchema();
+    const { rows } = await pool.query<{
+      key: string;
+      mime_type: string;
+      filename: string;
+      updated_at: string;
+    }>(`SELECT key, mime_type, filename, updated_at FROM custom_audio`);
+    const meta: Record<string, { filename: string; mimeType: string; updatedAt: string } | null> = {
+      victory_anthem: null,
+      defeat_sting: null,
+      winner_glimpse: null,
+    };
+    for (const r of rows) {
+      if (ALLOWED_AUDIO_KINDS.has(r.key)) {
+        meta[r.key] = {
+          filename: r.filename,
+          mimeType: r.mime_type,
+          updatedAt: r.updated_at,
+        };
+      }
+    }
+    res.json({ audio: meta });
+  } catch (err) {
+    console.error('Audio meta fetch failed:', err);
+    res.status(500).json({ error: 'Failed to load custom media info.' });
+  }
+});
+
+app.get('/api/audio/:kind', async (req, res) => {
+  try {
+    const kind = String(req.params.kind);
+    if (!ALLOWED_AUDIO_KINDS.has(kind)) {
+      res.status(404).json({ error: 'Media slot not found.' });
+      return;
+    }
+    await ensureExtraSchema();
+    const { rows } = await pool.query<{
+      mime_type: string;
+      filename: string;
+      data_base64: string;
+    }>(`SELECT mime_type, filename, data_base64 FROM custom_audio WHERE key = $1 LIMIT 1`, [kind]);
+    if (!rows[0]) {
+      res.status(404).json({ error: 'No custom media uploaded.' });
+      return;
+    }
+    const buf = Buffer.from(rows[0].data_base64, 'base64');
+    res.setHeader('Content-Type', rows[0].mime_type);
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(buf);
+  } catch (err) {
+    console.error('Audio stream failed:', err);
+    res.status(500).json({ error: 'Failed to load media.' });
+  }
+});
+
+app.post(
+  '/api/audio/:kind',
+  express.json({ limit: '12mb' }),
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const kind = String(req.params.kind);
+      if (!ALLOWED_AUDIO_KINDS.has(kind)) {
+        res.status(400).json({ error: 'Invalid media slot.' });
+        return;
+      }
+      const schema = z.object({
+        filename: z.string().min(1).max(120),
+        mimeType: z.string().min(3).max(60),
+        dataBase64: z.string().min(16),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid media upload payload.' });
+        return;
+      }
+      const mime = parsed.data.mimeType.toLowerCase().split(';')[0].trim();
+      const isGlimpse = kind === 'winner_glimpse';
+      if (isGlimpse ? !ALLOWED_GLIMPSE_MIMES.has(mime) : !ALLOWED_AUDIO_MIMES.has(mime)) {
+        res.status(400).json({
+          error: isGlimpse
+            ? 'Unsupported format. Please upload PNG, JPG, WebP, GIF, MP4, or WebM.'
+            : 'Unsupported audio format. Please upload MP3, WAV, OGG, M4A, AAC, or WebM.',
+        });
+        return;
+      }
+      const cleanedBase64 = parsed.data.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const approxBytes = Math.floor((cleanedBase64.length * 3) / 4);
+      const maxBytes = isGlimpse ? 8 * 1024 * 1024 : 6 * 1024 * 1024;
+      if (approxBytes > maxBytes) {
+        res.status(400).json({ error: `File is too large (max ${isGlimpse ? 8 : 6} MB).` });
+        return;
+      }
+      const safeFilename = parsed.data.filename.replace(/[^\w.\- ()]/g, '_').slice(0, 120);
+      await ensureExtraSchema();
+      await pool.query(
+        `INSERT INTO custom_audio (key, mime_type, filename, data_base64, updated_by_user_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT (key) DO UPDATE SET
+           mime_type = EXCLUDED.mime_type,
+           filename = EXCLUDED.filename,
+           data_base64 = EXCLUDED.data_base64,
+           updated_by_user_id = EXCLUDED.updated_by_user_id,
+           updated_at = now()`,
+        [kind, mime, safeFilename, cleanedBase64, req.dbUser!.id],
+      );
+      res.json({
+        saved: true,
+        key: kind,
+        filename: safeFilename,
+        mimeType: mime,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('Audio upload failed:', err);
+      res.status(500).json({ error: 'Failed to save custom media.' });
+    }
+  },
+);
+
+app.delete('/api/audio/:kind', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const kind = String(req.params.kind);
+    if (!ALLOWED_AUDIO_KINDS.has(kind)) {
+      res.status(400).json({ error: 'Invalid media slot.' });
+      return;
+    }
+    await ensureExtraSchema();
+    await pool.query(`DELETE FROM custom_audio WHERE key = $1`, [kind]);
+    res.json({ deleted: true, key: kind });
+  } catch (err) {
+    console.error('Audio delete failed:', err);
+    res.status(500).json({ error: 'Failed to delete custom media.' });
+  }
 });
 
 // Lazy seed helper attached to catalog / tournament reads
@@ -182,18 +355,35 @@ app.patch('/api/me', requireAuth, async (req: AuthRequest, res) => {
       displayName: z.string().min(2).max(50).optional(),
       username: z.string().min(3).max(30).regex(/^[a-zA-Z0-9_]+$/).optional(),
       bio: z.string().max(240).optional(),
+      whatsappPhone: z.string().max(24).optional(),
+      ntfyTopic: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid profile details.' });
       return;
     }
+    const cleanPhone =
+      parsed.data.whatsappPhone !== undefined
+        ? parsed.data.whatsappPhone.replace(/[^\d+\- ]/g, '').trim()
+        : undefined;
+    const cleanNtfy =
+      parsed.data.ntfyTopic !== undefined
+        ? parsed.data.ntfyTopic
+            .trim()
+            .replace(/^https?:\/\/ntfy\.sh\//i, '')
+            .replace(/[^a-zA-Z0-9_-]/g, '')
+            .slice(0, 64)
+        : undefined;
+    await ensureExtraSchema();
     const [updated] = await db
       .update(users)
       .set({
         ...(parsed.data.displayName !== undefined ? { displayName: parsed.data.displayName.trim() } : {}),
         ...(parsed.data.username !== undefined ? { username: parsed.data.username.trim() } : {}),
         ...(parsed.data.bio !== undefined ? { bio: parsed.data.bio.trim() } : {}),
+        ...(cleanPhone !== undefined ? { whatsappPhone: cleanPhone } : {}),
+        ...(cleanNtfy !== undefined ? { ntfyTopic: cleanNtfy } : {}),
         updatedAt: new Date(),
       })
       .where(eq(users.id, req.dbUser!.id))
@@ -1100,12 +1290,19 @@ app.get('/api/tournaments/:id/retention', requireAuth, async (req: AuthRequest, 
         ),
       );
 
+    if (myTeam) {
+      markOwnerResponded('retention', tid, myTeam.team.id);
+    }
+
+    const takeoverReminders = listRemindersForTournament('retention', tid);
+
     res.json({
       tournament: t,
       myTeam,
       eligiblePlayers,
       teams,
       retained,
+      takeoverReminders,
     });
   } catch (err) {
     console.error('Retention fetch failed:', err);
@@ -1186,17 +1383,127 @@ app.post('/api/tournaments/:id/retention', requireAuth, async (req: AuthRequest,
         })
         .where(eq(tournamentTeams.id, myTeam.team.id));
 
+      markOwnerResponded('retention', tid, myTeam.team.id);
+
       const allTeams = await tx.select().from(tournamentTeams).where(eq(tournamentTeams.tournamentId, tid));
       return allTeams.every((x) => x.retentionConfirmed);
     });
 
     if (allConfirmed) {
+      clearTournamentPhaseReminders('retention', tid);
       await initializeMegaAuction(tid);
     }
     broadcastRoom(`tournament:${tid}`, 'tournament_update', { tournamentId: tid });
     res.json({ confirmed: true, auctionStarted: allConfirmed });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to lock retentions.' });
+  }
+});
+
+// Owner responds "I'm Here" to cancel pending 20s AI takeover (Retention or Auction ONLY — NOT matches)
+app.post('/api/tournaments/:id/retention/respond', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const tid = parseId(req.params.id);
+    if (!tid) {
+      res.status(400).json({ error: 'Invalid tournament ID.' });
+      return;
+    }
+    const [myTeam] = await db
+      .select({ id: tournamentTeams.id })
+      .from(tournamentTeams)
+      .where(and(eq(tournamentTeams.tournamentId, tid), eq(tournamentTeams.ownerUserId, req.dbUser!.id)))
+      .limit(1);
+    if (!myTeam) {
+      res.status(403).json({ error: 'You do not own a franchise in this tournament.' });
+      return;
+    }
+    markOwnerResponded('retention', tid, myTeam.id);
+    broadcastRoom(`tournament:${tid}`, 'tournament_update', { tournamentId: tid, event: 'owner_responded' });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record response.' });
+  }
+});
+
+app.post('/api/tournaments/:id/auction/respond', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const tid = parseId(req.params.id);
+    if (!tid) {
+      res.status(400).json({ error: 'Invalid tournament ID.' });
+      return;
+    }
+    const [myTeam] = await db
+      .select({ id: tournamentTeams.id })
+      .from(tournamentTeams)
+      .where(and(eq(tournamentTeams.tournamentId, tid), eq(tournamentTeams.ownerUserId, req.dbUser!.id)))
+      .limit(1);
+    if (!myTeam) {
+      res.status(403).json({ error: 'You do not own a franchise in this tournament.' });
+      return;
+    }
+    markOwnerResponded('auction', tid, myTeam.id);
+    broadcastRoom(`tournament:${tid}`, 'auction_update', { tournamentId: tid, event: 'proxy_sync' });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record response.' });
+  }
+});
+
+app.post('/api/tournaments/:id/reminder/whatsapp', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const tid = parseId(req.params.id);
+    if (!tid) {
+      res.status(400).json({ error: 'Invalid tournament ID.' });
+      return;
+    }
+    const schema = z.object({
+      teamId: z.number().int().positive(),
+      phase: z.enum(['retention', 'auction']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid reminder request. Reminders apply to retention and auction only.' });
+      return;
+    }
+    const [t] = await db
+      .select({ id: tournaments.id, name: tournaments.name, creatorId: tournaments.creatorId })
+      .from(tournaments)
+      .where(eq(tournaments.id, tid))
+      .limit(1);
+    if (!t) {
+      res.status(404).json({ error: 'Tournament not found.' });
+      return;
+    }
+    const [target] = await db
+      .select({
+        id: tournamentTeams.id,
+        ownerUserId: tournamentTeams.ownerUserId,
+        franchiseCode: franchises.code,
+      })
+      .from(tournamentTeams)
+      .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+      .where(and(eq(tournamentTeams.tournamentId, tid), eq(tournamentTeams.id, parsed.data.teamId)))
+      .limit(1);
+    if (!target) {
+      res.status(404).json({ error: 'Team not found.' });
+      return;
+    }
+    if (t.creatorId !== req.dbUser!.id && target.ownerUserId !== req.dbUser!.id && req.dbUser!.role !== 'admin') {
+      res.status(403).json({ error: 'Only the host or team owner can send a WhatsApp reminder.' });
+      return;
+    }
+    const reminder = await triggerWhatsappTakeoverReminder({
+      phase: parsed.data.phase,
+      tournamentId: tid,
+      tournamentName: t.name,
+      teamId: target.id,
+      franchiseCode: target.franchiseCode,
+      ownerUserId: target.ownerUserId,
+      forceResend: true,
+    });
+    res.json({ reminder });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send WhatsApp reminder.' });
   }
 });
 
@@ -2970,11 +3277,16 @@ async function startServer() {
     });
   }
 
+  await ensureExtraSchema();
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`POWERPLAY server running on http://0.0.0.0:${PORT}`);
-    // Automatically settle expired auction lots every 1.5s so auctions never stall at 0s
+    // Automatically settle expired auction lots & run 20s WhatsApp reminder sweeps (Retention & Auction ONLY — never matches)
     setInterval(() => {
       sweepExpiredAuctionLots().catch(() => {});
+      sweepRetentionTakeovers(async (tid) => {
+        await initializeMegaAuction(tid);
+      }).catch(() => {});
     }, 1500);
   });
 }

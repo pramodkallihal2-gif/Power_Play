@@ -165,7 +165,10 @@ export function DashboardPage({ onNavigate, onlyMine = false }: DashboardPagePro
       <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-slate-100">Have a private tournament code?</h2>
-          <p className="text-xs text-slate-400 mt-0.5">Enter your friend’s invite code (for example, PP-A1B2C3) to claim an available franchise.</p>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Enter your friend’s invite code (for example, PP-A1B2C3) to claim an available franchise.
+            <span className="ml-1.5 text-cyan-300/90">· App by <strong className="font-semibold text-cyan-200">Pramod Kallihal</strong></span>
+          </p>
           {inviteError && <p className="text-xs text-red-400 mt-1.5">{inviteError}</p>}
         </div>
         <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, Award, Lock, MessageSquare, Search, Send, Sparkles, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, Award, Crosshair, History, Lock, MessageSquare, Search, Send, Sparkles, Volume2, VolumeX, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiJson } from '../lib/firebase.ts';
 import { formatOvers, formatRole, formatStage } from '../lib/format.ts';
@@ -15,7 +15,7 @@ import { FranchiseBadge } from '../components/FranchiseBadge.tsx';
 import { VoiceRoomBar } from '../components/VoiceRoomBar.tsx';
 import { FieldVisualizer } from '../components/FieldVisualizer.tsx';
 import type { FieldPlacement, FieldPreset } from '../lib/fielding.ts';
-import type { MatchDelivery, MatchRow, Player, TeamWithFranchise } from '../types/app.ts';
+import type { MatchDelivery, MatchHeadToHeadEntry, MatchRow, Player, TeamWithFranchise } from '../types/app.ts';
 
 const PITCH_IMG = '/src/assets/images/pitch_conditions_aerial_1798386218743.jpg';
 
@@ -57,6 +57,7 @@ interface PlayerStatRow {
     runsConceded: number;
     wickets: number;
     maidens: number;
+    battingPosition?: number;
   };
   player: Player;
 }
@@ -88,6 +89,7 @@ interface MatchDetail {
   tournamentStatus?: string;
   impactPlayerEnabled?: boolean;
   playerOfMatch?: PlayerOfMatchSummary | null;
+  headToHead?: MatchHeadToHeadEntry[];
   onlineUserIds: number[];
 }
 
@@ -104,6 +106,7 @@ export function MatchRoomPage({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [subTab, setSubTab] = useState<'live' | 'scorecard' | 'commentary'>('live');
+  const [selectedH2hBatterId, setSelectedH2hBatterId] = useState<number | null>(null);
 
   // Playing XI draft state
   const [xiIds, setXiIds] = useState<number[]>([]);
@@ -581,6 +584,84 @@ export function MatchRoomPage({
     return 'Bowler';
   };
 
+  const formatDeliveryChip = (d: MatchDelivery): string => {
+    if (d.isWicket) return 'W';
+    if (d.extraType === 'wide') return d.totalRuns > 1 ? `${d.totalRuns}WD` : 'WD';
+    if (d.extraType === 'no_ball') return d.runsBatter > 0 ? `${d.runsBatter}NB` : 'NB';
+    if (d.extraType === 'bye') return `${d.extras}B`;
+    if (d.extraType === 'leg_bye') return `${d.extras}LB`;
+    return d.totalRuns === 0 ? '•' : String(d.totalRuns);
+  };
+
+  const ballChipClass = (tag: string, dark = true) => {
+    if (tag === 'W') {
+      return dark
+        ? 'bg-red-600/90 border-red-400 text-white'
+        : 'bg-red-500/20 border-red-500/45 text-red-300';
+    }
+    if (tag === '4' || tag === '6') {
+      return dark
+        ? 'bg-[#0D6E4F] border-emerald-400 text-white'
+        : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200';
+    }
+    if (tag.includes('WD') || tag.includes('NB') || tag.includes('B') || tag.includes('LB')) {
+      return dark
+        ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
+        : 'bg-amber-500/15 border-amber-400/40 text-amber-200';
+    }
+    return dark
+      ? 'bg-white/10 border-white/15 text-slate-200'
+      : 'bg-slate-800/80 border-slate-700 text-slate-300';
+  };
+
+  const currentInningsDeliveries = live ? deliveries.filter((d) => d.inningsNumber === live.inningsNumber) : [];
+  const prevInningsSnapshot =
+    live && live.inningsNumber > 1
+      ? live.inningsHistory.find((h) => h.inningsNumber === live.inningsNumber - 1) ??
+        live.inningsHistory[live.inningsHistory.length - 1] ??
+        null
+      : null;
+  const showPrevInningsRecap = Boolean(
+    live &&
+      match.status === 'in_progress' &&
+      live.inningsNumber > 1 &&
+      live.legalBalls === 0 &&
+      live.currentOverBalls.length === 0 &&
+      currentInningsDeliveries.length === 0 &&
+      prevInningsSnapshot,
+  );
+  const prevInningsDeliveries = prevInningsSnapshot
+    ? [...deliveries.filter((d) => d.inningsNumber === prevInningsSnapshot.inningsNumber)].sort(
+        (a, b) => a.sequenceNumber - b.sequenceNumber,
+      )
+    : [];
+  const prevBattingTeam = prevInningsSnapshot
+    ? prevInningsSnapshot.battingTeamId === homeTeam?.team.id
+      ? homeTeam
+      : awayTeam
+    : null;
+  const prevBowlingTeam = prevInningsSnapshot
+    ? prevInningsSnapshot.bowlingTeamId === homeTeam?.team.id
+      ? homeTeam
+      : awayTeam
+    : null;
+  const prevOversGrouped = (() => {
+    const groups = new Map<number, MatchDelivery[]>();
+    for (const d of prevInningsDeliveries) {
+      const list = groups.get(d.overNumber) ?? [];
+      list.push(d);
+      groups.set(d.overNumber, list);
+    }
+    return [...groups.entries()].sort((a, b) => a[0] - b[0]);
+  })();
+  const prevLastSixTags = prevInningsDeliveries.slice(-6).map(formatDeliveryChip);
+  const headToHeadEntries = data.headToHead ?? [];
+  const activeH2h =
+    headToHeadEntries.find((h) => h.batterId === selectedH2hBatterId) ??
+    headToHeadEntries.find((h) => h.isStriker) ??
+    headToHeadEntries[0] ??
+    null;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -635,18 +716,33 @@ export function MatchRoomPage({
 
             <div className="text-center">
               {live && match.status === 'in_progress' ? (
-                <>
-                  <p className="text-xs text-emerald-300 font-medium">
-                    {live.inningsNumber >= 3 ? 'Super Over' : `Innings ${live.inningsNumber}`} · {battingTeam?.franchise.code} batting
-                  </p>
-                  <p className="text-4xl sm:text-5xl font-mono font-bold tabular-nums tracking-tight mt-1">
-                    {live.runs}/{live.wickets}
-                  </p>
-                  <p className="text-sm font-mono tabular-nums text-slate-300 mt-1">
-                    Overs {formatOvers(live.legalBalls)} / {live.inningsNumber >= 3 ? 1 : match.oversLimit}
-                    {live.target !== null && ` · Need ${Math.max(0, live.target - live.runs)} off ${Math.max(0, (live.inningsNumber >= 3 ? 1 : match.oversLimit) * 6 - live.legalBalls)}`}
-                  </p>
-                </>
+                showPrevInningsRecap && prevInningsSnapshot ? (
+                  <>
+                    <p className="text-xs text-amber-300 font-semibold">
+                      {prevInningsSnapshot.inningsNumber >= 3 ? 'Super Over' : `Innings ${prevInningsSnapshot.inningsNumber}`} Complete · {prevBattingTeam?.franchise.code}
+                    </p>
+                    <p className="text-4xl sm:text-5xl font-mono font-bold tabular-nums tracking-tight mt-1">
+                      {prevInningsSnapshot.runs}/{prevInningsSnapshot.wickets}
+                    </p>
+                    <p className="text-xs sm:text-sm font-mono tabular-nums text-slate-300 mt-1">
+                      Overs {formatOvers(prevInningsSnapshot.legalBalls)} / {prevInningsSnapshot.inningsNumber >= 3 ? 1 : match.oversLimit}
+                      {live.target !== null && ` · Target ${live.target}`} · Next innings awaiting 1st ball
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xs text-emerald-300 font-medium">
+                      {live.inningsNumber >= 3 ? 'Super Over' : `Innings ${live.inningsNumber}`} · {battingTeam?.franchise.code} batting
+                    </p>
+                    <p className="text-4xl sm:text-5xl font-mono font-bold tabular-nums tracking-tight mt-1">
+                      {live.runs}/{live.wickets}
+                    </p>
+                    <p className="text-sm font-mono tabular-nums text-slate-300 mt-1">
+                      Overs {formatOvers(live.legalBalls)} / {live.inningsNumber >= 3 ? 1 : match.oversLimit}
+                      {live.target !== null && ` · Need ${Math.max(0, live.target - live.runs)} off ${Math.max(0, (live.inningsNumber >= 3 ? 1 : match.oversLimit) * 6 - live.legalBalls)}`}
+                    </p>
+                  </>
+                )
               ) : (
                 <div className="flex flex-col items-center gap-2">
                   <p className="text-sm font-semibold text-amber-300">
@@ -704,17 +800,16 @@ export function MatchRoomPage({
                   {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
                   <span>{voiceEnabled ? 'Voice Result ON' : 'Voice OFF'}</span>
                 </button>
-                <div className="flex items-center gap-1.5 font-mono text-xs">
-                  {live.currentOverBalls.slice(-6).map((tag, i) => (
+                <div className="flex items-center gap-1.5 font-mono text-xs flex-wrap">
+                  {showPrevInningsRecap && prevLastSixTags.length > 0 && (
+                    <span className="text-[10px] uppercase tracking-wider text-amber-300/90 font-semibold mr-1">
+                      Prev Inn
+                    </span>
+                  )}
+                  {(showPrevInningsRecap ? prevLastSixTags : live.currentOverBalls.slice(-6)).map((tag, i) => (
                     <span
                       key={i}
-                      className={`w-8 h-8 rounded-md flex items-center justify-center font-bold border ${
-                        tag === 'W'
-                          ? 'bg-red-600/90 border-red-400 text-white'
-                          : tag === '4' || tag === '6'
-                            ? 'bg-[#0D6E4F] border-emerald-400 text-white'
-                            : 'bg-white/10 border-white/15 text-slate-200'
-                      }`}
+                      className={`min-w-8 h-8 px-1.5 rounded-md flex items-center justify-center font-bold border ${ballChipClass(tag, true)}`}
                     >
                       {tag}
                     </span>
@@ -1577,30 +1672,249 @@ export function MatchRoomPage({
           {subTab === 'live' && live && (() => {
             const myAutoSim = Boolean(myTeamId && live.autoSimTeams?.[String(myTeamId)]);
             const myLineup = myTeamId ? lineups.find((l) => l.teamId === myTeamId) : null;
+            const mySquadForImpact =
+              myTeamId && myTeamId === match.homeTeamId ? data.homeSquad : data.awaySquad;
+            const myBenchFallbackIds = myLineup
+              ? mySquadForImpact
+                  .filter((p) => !myLineup.playingXiIds.includes(p.id))
+                  .map((p) => p.id)
+              : [];
             const myContenderIds =
               myLineup?.impactPoolIds && myLineup.impactPoolIds.length > 0
-                ? myLineup.impactPoolIds
-                : myLineup?.impactPlayerId
+                ? myLineup.impactPoolIds.filter((pid) => !myLineup.playingXiIds.includes(pid))
+                : myLineup?.impactPlayerId && !myLineup.playingXiIds.includes(myLineup.impactPlayerId)
                   ? [myLineup.impactPlayerId]
-                  : [];
-            const alreadyUsedImpact = Boolean(myTeamId && live.impactUsedByTeam && live.impactUsedByTeam[String(myTeamId)] !== undefined);
-            const canUseImpact =
-              match.status === 'in_progress' &&
-              Boolean(data.impactPlayerEnabled) &&
-              Boolean(myTeamId) &&
-              !alreadyUsedImpact &&
-              myContenderIds.length > 0 &&
-              Boolean(myLineup);
+                  : myBenchFallbackIds;
+            const impactUsedInId = myTeamId ? live.impactUsedByTeam?.[String(myTeamId)] ?? null : null;
+            const impactUsedOutId = myTeamId ? live.impactOutByTeam?.[String(myTeamId)] ?? null : null;
+            const alreadyUsedImpact = Boolean(impactUsedInId);
             const subOutOptions = (myLineup?.playingXiIds ?? [])
-              .filter((pid) => !live.dismissedIds.includes(pid))
+              .filter((pid) => {
+                if (live.dismissedIds.includes(pid)) return false;
+                if (live.strikerId === pid || live.nonStrikerId === pid) return false;
+                const bs = live.battingStats[String(pid)];
+                if (bs && bs.balls > 0) return false;
+                if (live.currentBowlerId === pid && live.currentOverBalls.length > 0) return false;
+                return true;
+              })
               .map((pid) => allPlayersMap.get(pid))
               .filter((p): p is Player => Boolean(p));
             const subInOptions = myContenderIds
               .map((pid) => allPlayersMap.get(pid))
               .filter((p): p is Player => Boolean(p));
+            const selectedOutPlayer = allPlayersMap.get(impactOutId) ?? null;
+            const selectedInPlayer = allPlayersMap.get(impactInId) ?? null;
+            const currentOverseasInXi = (myLineup?.playingXiIds ?? [])
+              .filter((pid) => allPlayersMap.get(pid)?.isOverseas).length;
+            const wouldExceedOverseas = Boolean(
+              selectedInPlayer?.isOverseas &&
+                selectedOutPlayer &&
+                !selectedOutPlayer.isOverseas &&
+                currentOverseasInXi >= 4,
+            );
+            const canUseImpact =
+              match.status === 'in_progress' &&
+              Boolean(data.impactPlayerEnabled) &&
+              Boolean(myTeamId) &&
+              !alreadyUsedImpact &&
+              subInOptions.length > 0 &&
+              subOutOptions.length > 0 &&
+              Boolean(myLineup);
+
+            const prevBatRows =
+              prevInningsSnapshot
+                ? [...stats]
+                    .filter(
+                      (s) =>
+                        s.stat.teamId === prevInningsSnapshot.battingTeamId &&
+                        (s.stat.ballsFaced > 0 || s.stat.runsScored > 0 || s.stat.isOut),
+                    )
+                    .sort((a, b) => (a.stat.battingPosition ?? 99) - (b.stat.battingPosition ?? 99))
+                : [];
+            const prevBowlRows =
+              prevInningsSnapshot
+                ? stats.filter(
+                    (s) => s.stat.teamId === prevInningsSnapshot.bowlingTeamId && s.stat.ballsBowled > 0,
+                  )
+                : [];
+            const prevExtras = prevInningsSnapshot?.extras ?? { wides: 0, noBalls: 0, byes: 0, legByes: 0 };
+            const prevExtrasTotal = prevExtras.wides + prevExtras.noBalls + prevExtras.byes + prevExtras.legByes;
+            const prevRunRate =
+              prevInningsSnapshot && prevInningsSnapshot.legalBalls > 0
+                ? (prevInningsSnapshot.runs / (prevInningsSnapshot.legalBalls / 6)).toFixed(2)
+                : '0.00';
 
             return (
               <div className="space-y-6">
+                {showPrevInningsRecap && prevInningsSnapshot && (
+                  <div className="bg-[#142038] border border-amber-400/35 rounded-xl overflow-hidden">
+                    <div className="px-4 sm:px-5 py-3.5 bg-gradient-to-r from-amber-500/15 via-[#142038] to-[#0F192D] border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        {prevBattingTeam && (
+                          <FranchiseBadge
+                            code={prevBattingTeam.franchise.code}
+                            primaryColor={prevBattingTeam.franchise.primaryColor}
+                            textColor={prevBattingTeam.franchise.textColor}
+                            size="sm"
+                          />
+                        )}
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <History className="w-4 h-4 text-amber-300" />
+                            <h3 className="text-sm font-bold text-slate-100">
+                              Previous Innings Complete — {prevBattingTeam?.franchise.name ?? 'Batting Team'}
+                            </h3>
+                          </div>
+                          <p className="text-[11px] text-amber-200/85 mt-0.5">
+                            Showing previous innings scorecard & balls until the first ball of Innings {live.inningsNumber} is delivered.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-left sm:text-right">
+                        <p className="text-lg font-mono font-bold tabular-nums text-white">
+                          {prevInningsSnapshot.runs}/{prevInningsSnapshot.wickets}{' '}
+                          <span className="text-xs font-medium text-slate-300">
+                            ({formatOvers(prevInningsSnapshot.legalBalls)} ov · RR {prevRunRate})
+                          </span>
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-300">
+                          Extras: {prevExtrasTotal} (w {prevExtras.wides}, nb {prevExtras.noBalls}, b {prevExtras.byes}, lb {prevExtras.legByes})
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-cyan-500/15">
+                      <div className="overflow-x-auto">
+                        <div className="px-4 py-2 bg-[#0F192D]/60 border-b border-cyan-500/15 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Batting ({prevBattingTeam?.franchise.code})
+                        </div>
+                        <table className="w-full text-xs sm:text-sm">
+                          <thead className="bg-[#0F192D]/85 border-b border-cyan-500/15 text-[11px] text-slate-400 text-left">
+                            <tr>
+                              <th className="py-2 px-3">Batter</th>
+                              <th className="py-2 px-2">Dismissal</th>
+                              <th className="py-2 px-2 text-right">R</th>
+                              <th className="py-2 px-2 text-right">B</th>
+                              <th className="py-2 px-2 text-right">4s</th>
+                              <th className="py-2 px-2 text-right">6s</th>
+                              <th className="py-2 px-3 text-right">SR</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-cyan-500/10">
+                            {prevBatRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={7} className="py-4 text-center text-xs text-slate-400">
+                                  No batting entries recorded.
+                                </td>
+                              </tr>
+                            ) : (
+                              prevBatRows.map((r) => {
+                                const sr = r.stat.ballsFaced > 0 ? ((r.stat.runsScored / r.stat.ballsFaced) * 100).toFixed(1) : '0.0';
+                                return (
+                                  <tr key={r.player.id}>
+                                    <td className="py-2 px-3 font-medium text-slate-100 whitespace-nowrap">{r.player.name}</td>
+                                    <td className="py-2 px-2 text-[11px] text-slate-400 max-w-[140px] truncate" title={r.stat.dismissalText}>
+                                      {r.stat.dismissalText}
+                                    </td>
+                                    <td className="py-2 px-2 text-right font-mono font-bold tabular-nums text-white">{r.stat.runsScored}</td>
+                                    <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{r.stat.ballsFaced}</td>
+                                    <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{r.stat.fours}</td>
+                                    <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{r.stat.sixes}</td>
+                                    <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">{sr}</td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <div className="px-4 py-2 bg-[#0F192D]/60 border-b border-cyan-500/15 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Bowling ({prevBowlingTeam?.franchise.code})
+                        </div>
+                        <table className="w-full text-xs sm:text-sm">
+                          <thead className="bg-[#0F192D]/85 border-b border-cyan-500/15 text-[11px] text-slate-400 text-left">
+                            <tr>
+                              <th className="py-2 px-3">Bowler</th>
+                              <th className="py-2 px-2 text-right">O</th>
+                              <th className="py-2 px-2 text-right">M</th>
+                              <th className="py-2 px-2 text-right">R</th>
+                              <th className="py-2 px-2 text-right">W</th>
+                              <th className="py-2 px-3 text-right">Econ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-cyan-500/10">
+                            {prevBowlRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="py-4 text-center text-xs text-slate-400">
+                                  No bowling figures recorded.
+                                </td>
+                              </tr>
+                            ) : (
+                              prevBowlRows.map((r) => (
+                                <tr key={r.player.id}>
+                                  <td className="py-2 px-3 font-medium text-slate-100 whitespace-nowrap">{r.player.name}</td>
+                                  <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{formatOvers(r.stat.ballsBowled)}</td>
+                                  <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{r.stat.maidens}</td>
+                                  <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-300">{r.stat.runsConceded}</td>
+                                  <td className="py-2 px-2 text-right font-mono font-bold tabular-nums text-emerald-300">{r.stat.wickets}</td>
+                                  <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                                    {(r.stat.runsConceded / (r.stat.ballsBowled / 6)).toFixed(2)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {prevOversGrouped.length > 0 && (
+                      <div className="border-t border-cyan-500/15 px-4 py-3 bg-[#0F192D]/50 space-y-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Previous Innings Over-by-Over Balls ({prevInningsDeliveries.length} deliveries)
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {prevOversGrouped.map(([overNum, balls]) => {
+                            const overRuns = balls.reduce((sum, b) => sum + b.totalRuns, 0);
+                            const overWkts = balls.filter((b) => b.isWicket).length;
+                            const bowlerName = allPlayersMap.get(balls[0].bowlerId)?.name ?? `#${balls[0].bowlerId}`;
+                            return (
+                              <div
+                                key={overNum}
+                                className="rounded-lg border border-cyan-500/20 bg-[#142038] px-2.5 py-2 space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-3 text-[10px]">
+                                  <span className="font-mono font-bold text-cyan-300">Ov {overNum + 1}</span>
+                                  <span className="text-slate-400 truncate max-w-[110px]">{bowlerName}</span>
+                                  <span className="font-mono font-semibold text-slate-200">
+                                    {overRuns}/{overWkts}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 flex-wrap font-mono text-[10px]">
+                                  {balls.map((d) => {
+                                    const tag = formatDeliveryChip(d);
+                                    return (
+                                      <span
+                                        key={d.id}
+                                        title={d.commentary}
+                                        className={`min-w-6 h-6 px-1 rounded border flex items-center justify-center font-bold ${ballChipClass(tag, false)}`}
+                                      >
+                                        {tag}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid lg:grid-cols-2 gap-6">
                   <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
                     <div className="px-5 py-3 border-b border-cyan-500/20 text-sm font-bold text-slate-100">
@@ -1675,57 +1989,273 @@ export function MatchRoomPage({
                   </div>
                 </div>
 
-                {/* Live Impact Player Substitution Bar */}
+                {/* Head-to-Head Matchup Card */}
+                {activeH2h && (() => {
+                  const h2hBatter = allPlayersMap.get(activeH2h.batterId);
+                  const h2hBowler = allPlayersMap.get(activeH2h.bowlerId);
+                  const batterPct = Math.max(10, Math.min(90, Math.round(activeH2h.batterEdgePct)));
+                  const bowlerPct = 100 - batterPct;
+
+                  return (
+                    <div className="bg-[#142038] border border-cyan-500/25 rounded-xl overflow-hidden">
+                      <div className="px-4 sm:px-5 py-3 bg-[#0F192D]/85 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <Crosshair className="w-4 h-4 text-cyan-300" />
+                          <span className="text-sm font-bold text-slate-100">Head-to-Head Matchup</span>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/15 border border-cyan-400/35 text-cyan-200">
+                            {activeH2h.phaseLabel}
+                          </span>
+                        </div>
+                        {headToHeadEntries.length > 1 && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {headToHeadEntries.map((entry) => {
+                              const p = allPlayersMap.get(entry.batterId);
+                              const active = entry.batterId === activeH2h.batterId;
+                              return (
+                                <button
+                                  key={entry.batterId}
+                                  type="button"
+                                  onClick={() => setSelectedH2hBatterId(entry.batterId)}
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100'
+                                      : 'bg-slate-800/70 border-slate-700 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {p?.name ?? `#${entry.batterId}`}{entry.isStriker ? ' *' : ''}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-4 sm:p-5 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-base font-bold text-white">
+                              {h2hBatter?.name ?? `#${activeH2h.batterId}`}{' '}
+                              <span className="text-xs font-semibold text-slate-400 mx-1">vs</span>{' '}
+                              {h2hBowler?.name ?? `#${activeH2h.bowlerId}`}
+                            </p>
+                            <p className="text-[11px] text-slate-400 mt-0.5">{activeH2h.styleTag}</p>
+                          </div>
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                              batterPct >= 56
+                                ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+                                : bowlerPct >= 56
+                                  ? 'bg-rose-500/15 border-rose-400/45 text-rose-200'
+                                  : 'bg-amber-500/15 border-amber-400/45 text-amber-200'
+                            }`}
+                          >
+                            {activeH2h.verdict}
+                          </span>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] font-mono">
+                            <span className="text-emerald-300 font-semibold">
+                              Batter Edge {batterPct}%
+                            </span>
+                            <span className="text-rose-300 font-semibold">
+                              Bowler Edge {bowlerPct}%
+                            </span>
+                          </div>
+                          <div className="h-2.5 rounded-full overflow-hidden bg-slate-800 flex">
+                            <div
+                              className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
+                              style={{ width: `${batterPct}%` }}
+                            />
+                            <div
+                              className="h-full bg-gradient-to-r from-amber-400 to-rose-500 transition-all duration-300"
+                              style={{ width: `${bowlerPct}%` }}
+                            />
+                          </div>
+                          <p className="text-xs text-slate-300 leading-relaxed">{activeH2h.insight}</p>
+                        </div>
+
+                        <div className="grid md:grid-cols-3 gap-3">
+                          <div className="rounded-lg border border-cyan-500/20 bg-[#0F192D]/75 p-3 space-y-2">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300">This Match</p>
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-xl font-mono font-bold text-white tabular-nums">
+                                {activeH2h.today.runs}
+                                <span className="text-xs font-normal text-slate-400 ml-1">({activeH2h.today.balls}b)</span>
+                              </span>
+                              <span className="text-xs font-mono text-emerald-300 tabular-nums">
+                                SR {activeH2h.today.sr.toFixed(1)}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 font-mono">
+                              <span>{activeH2h.today.fours}×4</span>
+                              <span>{activeH2h.today.sixes}×6</span>
+                              <span>Dots {activeH2h.today.dotPct}%</span>
+                              <span className={activeH2h.today.wickets > 0 ? 'text-rose-300 font-bold' : ''}>
+                                {activeH2h.today.wickets}W
+                              </span>
+                            </div>
+                            {activeH2h.today.recentBalls.length > 0 && (
+                              <div className="flex items-center gap-1 flex-wrap pt-1">
+                                {activeH2h.today.recentBalls.map((tag, i) => (
+                                  <span
+                                    key={i}
+                                    className={`min-w-6 h-5 px-1 rounded border flex items-center justify-center font-mono text-[10px] font-bold ${ballChipClass(tag, false)}`}
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="rounded-lg border border-cyan-500/20 bg-[#0F192D]/75 p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">Tournament H2H</p>
+                              <span className="text-[10px] text-slate-400 font-mono">
+                                {activeH2h.tournament.matchesFaced} {activeH2h.tournament.matchesFaced === 1 ? 'match' : 'matches'}
+                              </span>
+                            </div>
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-xl font-mono font-bold text-white tabular-nums">
+                                {activeH2h.tournament.runs}
+                                <span className="text-xs font-normal text-slate-400 ml-1">({activeH2h.tournament.balls}b)</span>
+                              </span>
+                              <span className="text-xs font-mono text-amber-200 tabular-nums">
+                                SR {activeH2h.tournament.sr.toFixed(1)}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 font-mono">
+                              <span>
+                                Avg {activeH2h.tournament.avg !== null ? activeH2h.tournament.avg.toFixed(1) : '—'}
+                              </span>
+                              <span>Dots {activeH2h.tournament.dotPct}%</span>
+                              <span className={activeH2h.tournament.wickets > 0 ? 'text-rose-300 font-bold' : ''}>
+                                {activeH2h.tournament.wickets}W
+                              </span>
+                            </div>
+                            {activeH2h.tournament.recentBalls.length > 0 && (
+                              <div className="flex items-center gap-1 flex-wrap pt-1">
+                                {activeH2h.tournament.recentBalls.map((tag, i) => (
+                                  <span
+                                    key={i}
+                                    className={`min-w-6 h-5 px-1 rounded border flex items-center justify-center font-mono text-[10px] font-bold ${ballChipClass(tag, false)}`}
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="rounded-lg border border-cyan-500/20 bg-[#0F192D]/75 p-3 space-y-2">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">Season & Career Form</p>
+                            <div className="space-y-1.5 text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-300 truncate">{h2hBatter?.name ?? 'Batter'}</span>
+                                <span className="font-mono text-emerald-300 whitespace-nowrap">
+                                  {activeH2h.batterForm.tournamentRuns}r · SR {activeH2h.batterForm.tournamentSr.toFixed(0)}
+                                </span>
+                              </div>
+                              <p className="text-[10px] font-mono text-slate-400">
+                                Career: {activeH2h.batterForm.careerRuns}r · SR {activeH2h.batterForm.careerSr.toFixed(1)} · {activeH2h.batterForm.tournamentMatches} mat
+                              </p>
+                              <div className="border-t border-slate-700/70 pt-1.5 flex items-center justify-between gap-2">
+                                <span className="text-slate-300 truncate">{h2hBowler?.name ?? 'Bowler'}</span>
+                                <span className="font-mono text-rose-300 whitespace-nowrap">
+                                  {activeH2h.bowlerForm.tournamentWickets}w · Ec {activeH2h.bowlerForm.tournamentEcon.toFixed(2)}
+                                </span>
+                              </div>
+                              <p className="text-[10px] font-mono text-slate-400">
+                                Career: {activeH2h.bowlerForm.careerWickets}w · Ec {activeH2h.bowlerForm.careerEcon.toFixed(2)} · {activeH2h.bowlerForm.tournamentMatches} mat
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Live Impact Player Status / Substitution Bar */}
+                {alreadyUsedImpact && impactUsedInId && (
+                  <div className="bg-emerald-500/10 border border-emerald-400/35 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-emerald-300">Impact Player Used</span>
+                    <span className="text-slate-200">
+                      <strong className="text-white">{allPlayersMap.get(impactUsedInId)?.name ?? `#${impactUsedInId}`}</strong>{' '}
+                      ({formatRole(allPlayersMap.get(impactUsedInId)?.role ?? 'batter')})
+                      {impactUsedOutId && (
+                        <>
+                          {' '}replaced{' '}
+                          <strong className="text-slate-300">{allPlayersMap.get(impactUsedOutId)?.name ?? `#${impactUsedOutId}`}</strong>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 {canUseImpact && (
-                  <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-bold text-slate-100">Use Impact Player Substitute</p>
-                      <p className="text-[11px] text-slate-400">Swap one active XI player with one of your nominated bench contenders.</p>
+                  <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-bold text-slate-100">Use Impact Player Substitute</p>
+                        <p className="text-[11px] text-slate-400">
+                          Swap an unbatted XI player with a bench contender (max 4 overseas in XI).
+                          {currentOverseasInXi >= 4 && (
+                            <span className="ml-1 text-amber-300">Currently 4/4 overseas in XI.</span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={impactOutId}
+                          onChange={(e) => setImpactOutId(Number(e.target.value))}
+                          className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#0F192D]"
+                        >
+                          <option value={0}>Player Out...</option>
+                          {subOutOptions.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({formatRole(p.role)}{p.isOverseas ? ' · OS' : ' · IND'})
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={impactInId}
+                          onChange={(e) => setImpactInId(Number(e.target.value))}
+                          className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#0F192D]"
+                        >
+                          <option value={0}>Impact Sub In...</option>
+                          {subInOptions.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({formatRole(p.role)} · {p.overallRating}{p.isOverseas ? ' · OS' : ' · IND'})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={busy || !impactOutId || !impactInId || wouldExceedOverseas}
+                          onClick={async () => {
+                            const res = await act(`/api/matches/${matchId}/impact-sub`, {
+                              playerOutId: impactOutId,
+                              playerInId: impactInId,
+                            });
+                            if (res) {
+                              setImpactOutId(0);
+                              setImpactInId(0);
+                              setStatusNotice('Impact Player substitution applied.');
+                            }
+                          }}
+                          className="px-3.5 py-1.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
+                        >
+                          Apply Sub
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={impactOutId}
-                        onChange={(e) => setImpactOutId(Number(e.target.value))}
-                        className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#142038]"
-                      >
-                        <option value={0}>Player Out...</option>
-                        {subOutOptions.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({formatRole(p.role)})
-                          </option>
-                        ))}
-                      </select>
-                      <select
-                        value={impactInId}
-                        onChange={(e) => setImpactInId(Number(e.target.value))}
-                        className="px-2.5 py-1.5 text-xs border border-slate-700 rounded-lg bg-[#142038]"
-                      >
-                        <option value={0}>Impact Sub In...</option>
-                        {subInOptions.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({formatRole(p.role)} · {p.overallRating})
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        disabled={busy || !impactOutId || !impactInId}
-                        onClick={async () => {
-                          const res = await act(`/api/matches/${matchId}/impact-sub`, {
-                            playerOutId: impactOutId,
-                            playerInId: impactInId,
-                          });
-                          if (res) {
-                            setImpactOutId(0);
-                            setImpactInId(0);
-                            setStatusNotice('Impact Player substitution applied.');
-                          }
-                        }}
-                        className="px-3.5 py-1.5 bg-[#0D6E4F] hover:bg-[#09573E] text-white text-xs font-semibold rounded-lg disabled:opacity-40 whitespace-nowrap"
-                      >
-                        Apply Sub
-                      </button>
-                    </div>
+                    {wouldExceedOverseas && (
+                      <p className="text-[11px] text-amber-300">
+                        Cannot replace a domestic player with an overseas Impact Sub when 4 overseas players are already in your XI. Choose an overseas Player Out or a domestic Impact Sub In.
+                      </p>
+                    )}
                   </div>
                 )}
 

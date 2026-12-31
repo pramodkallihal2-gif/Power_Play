@@ -183,6 +183,9 @@ export function AuthModal() {
             </button>
           )}
         </div>
+        <div className="mt-4 pt-3 border-t border-cyan-500/15 text-center text-[11px] text-slate-400">
+          POWERPLAY · Developed by <strong className="text-cyan-200 font-semibold">Pramod Kallihal</strong>
+        </div>
       </div>
     </div>
   );

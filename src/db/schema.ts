@@ -81,6 +81,7 @@ export interface MatchLiveState {
     { balls: number; runs: number; wickets: number; wides: number; noBalls: number; maidens: number; overRunsStart: number }
   >;
   impactUsedByTeam: Record<string, number | null>;
+  impactOutByTeam?: Record<string, number | null>;
   currentOverBalls: string[];
   inningsHistory: MatchInningsSnapshot[];
   pendingDecision: LivePendingDecision | null;
@@ -105,6 +106,8 @@ export const users = pgTable('users', {
   displayName: text('display_name').notNull(),
   avatarUrl: text('avatar_url'),
   bio: text('bio').notNull().default(''),
+  whatsappPhone: text('whatsapp_phone').notNull().default(''),
+  ntfyTopic: text('ntfy_topic').notNull().default(''),
   role: text('role').notNull().default('player'), // 'player' | 'admin'
   totalPlaySeconds: integer('total_play_seconds').notNull().default(0),
   lastActiveAt: timestamp('last_active_at').defaultNow().notNull(),
@@ -521,3 +524,13 @@ export const playerTrades = pgTable(
     index('idx_trades_status').on(table.tournamentId, table.status),
   ],
 );
+
+export const customAudio = pgTable('custom_audio', {
+  key: text('key').primaryKey(),
+  mimeType: text('mime_type').notNull(),
+  filename: text('filename').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  updatedByUserId: integer('updated_by_user_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+

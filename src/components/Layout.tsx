@@ -206,8 +206,14 @@ export function Layout({ currentPath, onNavigate, breadcrumb, primaryAction, chi
 
         <GlobalVoiceDock currentPath={currentPath} onNavigate={onNavigate} />
 
-        <main className="flex-1 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto">
-          {children}
+        <main className="flex-1 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-[1360px] w-full mx-auto flex flex-col">
+          <div className="flex-1">{children}</div>
+          <footer className="mt-10 pt-4 border-t border-cyan-500/15 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>POWERPLAY · Multiplayer IPL Franchise Simulator</span>
+            <span>
+              Developed by <strong className="text-cyan-200 font-semibold">Pramod Kallihal</strong>
+            </span>
+          </footer>
         </main>
       </div>
 
