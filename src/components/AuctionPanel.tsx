@@ -198,6 +198,11 @@ export function AuctionPanel({
     participatingFranchiseCodes = [],
     autoAiProxyTeamIds = [],
     takeoverReminders = [],
+    onlineHumanCount = 0,
+    requiredOnlineCount = 2,
+    waitingForOnlineOwners = false,
+    awaitingCreator = false,
+    pausedReason = null,
     recentBids,
     currentLotContenders = [],
     squadCounts,
@@ -240,7 +245,11 @@ export function AuctionPanel({
 
   let bidDisabledReason: string | null = null;
   if (myTeam && currentPlayer) {
-    if (state.status !== 'active') bidDisabledReason = 'Auction is not active.';
+    if (awaitingCreator || state.status === 'awaiting_creator') {
+      bidDisabledReason = 'Waiting for the tournament creator to approve and start the Mega Auction.';
+    } else if (waitingForOnlineOwners || state.status === 'waiting_owners') {
+      bidDisabledReason = `Auction paused — at least ${requiredOnlineCount} human owners must be online (${onlineHumanCount}/${requiredOnlineCount} online).`;
+    } else if (state.status !== 'active') bidDisabledReason = 'Auction is not active.';
     else if (isLeading) bidDisabledReason = 'Your franchise holds the highest bid right now.';
     else if (hasPassed) bidDisabledReason = 'You passed on this player — wait for the next lot.';
     else if (mySquadCount >= tournament.maxSquadSize) bidDisabledReason = `Squad full (${tournament.maxSquadSize}/${tournament.maxSquadSize}).`;
@@ -323,17 +332,57 @@ export function AuctionPanel({
                 {voiceOn ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
                 <span>{voiceOn ? 'Auctioneer ON' : 'Muted'}</span>
               </button>
+              <span className="px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-[11px] font-mono tabular-nums text-emerald-200">
+                Online: {onlineHumanCount}/{requiredOnlineCount} min
+              </span>
               <div className="font-mono text-sm tabular-nums text-white bg-black/25 px-2.5 py-1 rounded-lg border border-white/10">
-                {secondsLeft === 0 && currentPlayer ? (
+                {awaitingCreator || state.status === 'awaiting_creator' ? (
+                  <span className="text-amber-300 font-bold text-xs">Awaiting Host</span>
+                ) : waitingForOnlineOwners || state.status === 'waiting_owners' ? (
+                  <span className="text-amber-300 font-bold text-xs">Paused</span>
+                ) : secondsLeft === 0 && currentPlayer ? (
                   <span className="text-amber-300 font-bold animate-pulse text-xs">Hammering…</span>
                 ) : (
-                  <>
-                    <span className={secondsLeft <= 5 ? 'text-red-400 font-bold' : 'text-cyan-300 font-bold'}>{secondsLeft}s</span>
-                  </>
+                  <span className={secondsLeft <= 5 ? 'text-red-400 font-bold' : 'text-cyan-300 font-bold'}>{secondsLeft}s</span>
                 )}
               </div>
             </div>
           </div>
+
+          {(awaitingCreator || state.status === 'awaiting_creator') && (
+            <div className="mt-3.5 p-4 rounded-xl bg-amber-500/15 border border-amber-400/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <p className="text-sm font-bold text-amber-200">
+                  Creator Permission Required to Start Mega Auction
+                </p>
+                <p className="text-xs text-amber-100/90">
+                  {isCreator
+                    ? onlineHumanCount >= requiredOnlineCount
+                      ? `All retentions are locked and ${onlineHumanCount} human owner(s) are online. Approve to start the Mega Auction.`
+                      : `At least ${requiredOnlineCount} human owners must be online before starting (${onlineHumanCount}/${requiredOnlineCount} currently online).`
+                    : `All retentions are locked — waiting for the tournament creator to approve and start the Mega Auction (${onlineHumanCount}/${requiredOnlineCount} online).`}
+                </p>
+              </div>
+              {isCreator && (
+                <button
+                  type="button"
+                  disabled={busy || onlineHumanCount < requiredOnlineCount}
+                  onClick={() => act(`/api/tournaments/${tournament.id}/auction/start`)}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold whitespace-nowrap disabled:opacity-45"
+                >
+                  {busy ? 'Starting…' : 'Approve & Start Mega Auction'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {!awaitingCreator && state.status !== 'awaiting_creator' && (waitingForOnlineOwners || state.status === 'waiting_owners') && (
+            <div className="mt-3.5 p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/50 text-xs text-amber-100">
+              <strong className="text-amber-200">Auction Paused:</strong>{' '}
+              {pausedReason ?? `Waiting for at least ${requiredOnlineCount} human owners to be online (${onlineHumanCount}/${requiredOnlineCount} online).`}{' '}
+              The auction resumes automatically once enough owners rejoin — even if AI temporarily took over inactive teams.
+            </div>
+          )}
 
           {hammerBanner && (
             <div className="mt-3.5 px-3.5 py-2.5 rounded-lg bg-cyan-500/15 border border-cyan-400/45 text-xs font-bold text-cyan-200 flex items-center gap-2">
@@ -609,7 +658,7 @@ export function AuctionPanel({
                         : `Bid ${formatCurrencyLakhs(nextBidLakhs)}`}
                   </button>
                   <button
-                    disabled={busy || hasPassed || isLeading}
+                    disabled={busy || hasPassed || isLeading || state.status !== 'active' || waitingForOnlineOwners}
                     onClick={() => act(`/api/tournaments/${tournament.id}/auction/pass`)}
                     className="min-h-[46px] sm:min-h-[42px] px-4 bg-white/10 hover:bg-white/20 text-white border border-white/20 text-sm font-semibold rounded-xl sm:rounded-lg transition-colors disabled:opacity-40 whitespace-nowrap"
                   >
@@ -642,14 +691,14 @@ export function AuctionPanel({
           </p>
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
             <button
-              disabled={busy || !currentPlayer}
+              disabled={busy || !currentPlayer || state.status !== 'active' || waitingForOnlineOwners}
               onClick={() => act(`/api/tournaments/${tournament.id}/auction/hammer`)}
               className="min-h-[42px] px-3.5 bg-slate-700/90 hover:bg-slate-600 text-white text-xs font-semibold rounded-lg disabled:opacity-40"
             >
               Hammer / Next
             </button>
             <button
-              disabled={busy || !currentPlayer}
+              disabled={busy || !currentPlayer || state.status !== 'active' || waitingForOnlineOwners}
               onClick={() => act(`/api/tournaments/${tournament.id}/auction/fast-forward`, { lots: 10 })}
               className="min-h-[42px] px-3.5 border border-slate-600 hover:bg-slate-800/80 text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-40"
             >

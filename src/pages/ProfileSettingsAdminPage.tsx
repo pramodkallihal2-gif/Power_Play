@@ -427,9 +427,26 @@ export function AdminPage() {
       totalMatches: number;
       createdAt: string;
     }>;
+    allTournaments?: Array<{
+      id: number;
+      name: string;
+      visibility: string;
+      status: string;
+      season: string;
+      creatorUsername: string;
+      creatorEmail: string;
+      creatorName: string;
+      humanCount: number;
+      completedMatches: number;
+      totalMatches: number;
+      championCode?: string | null;
+      championName?: string | null;
+      createdAt: string;
+    }>;
     counts: {
       totalUsers: number;
       tournaments: number;
+      completedTournaments?: number;
       players: number;
       matches: number;
       activeMatches: number;
@@ -439,7 +456,10 @@ export function AdminPage() {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [userSearch, setUserSearch] = useState('');
+  const [tournamentFilter, setTournamentFilter] = useState<'all' | 'active' | 'completed'>('all');
   const [confirmTerminateId, setConfirmTerminateId] = useState<number | null>(null);
+  const [confirmBulkScope, setConfirmBulkScope] = useState<'completed' | 'all' | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [tickNow, setTickNow] = useState<number>(() => Date.now());
   const [loadedAt, setLoadedAt] = useState<number>(() => Date.now());
@@ -508,12 +528,34 @@ export function AdminPage() {
     try {
       await apiJson(`/api/admin/tournaments/${tournamentId}`, { method: 'DELETE' });
       setConfirmTerminateId(null);
-      setAdminMsg(`Terminated tournament "${name}".`);
+      setAdminMsg(`Deleted tournament "${name}".`);
       load();
     } catch (err) {
-      setAdminMsg(err instanceof Error ? err.message : 'Unable to terminate tournament.');
+      setAdminMsg(err instanceof Error ? err.message : 'Unable to delete tournament.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleBulkDelete = async (scope: 'completed' | 'all') => {
+    setBulkBusy(true);
+    setAdminMsg(null);
+    try {
+      const res = await apiJson<{ deletedCount: number; scope: string }>('/api/admin/tournaments/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      });
+      setConfirmBulkScope(null);
+      setAdminMsg(
+        scope === 'completed'
+          ? `Deleted ${res.deletedCount} completed tournament(s).`
+          : `Deleted all ${res.deletedCount} tournament(s).`,
+      );
+      load();
+    } catch (err) {
+      setAdminMsg(err instanceof Error ? err.message : 'Unable to delete tournaments.');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -554,7 +596,7 @@ export function AdminPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-100">Platform Administration</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Monitor live active matches, inspect users by username and email, and terminate unauthorized running tournaments.
+            Monitor live active matches, inspect users by username and email, and delete any running or completed tournament.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -626,8 +668,8 @@ export function AdminPage() {
               <p className="text-2xl font-mono font-semibold tabular-nums text-amber-300 mt-1">{data.counts.activeMatches}</p>
             </div>
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
-              <p className="text-xs text-slate-400">Running Tournaments</p>
-              <p className="text-2xl font-mono font-semibold tabular-nums mt-1">{data.runningTournaments.length}</p>
+              <p className="text-xs text-slate-400">All Tournaments</p>
+              <p className="text-2xl font-mono font-semibold tabular-nums mt-1">{data.counts.tournaments}</p>
             </div>
             <div className="bg-[#142038] border border-cyan-500/20 rounded-xl p-5">
               <p className="text-xs text-slate-400">Catalog Players</p>
@@ -795,77 +837,167 @@ export function AdminPage() {
             )}
           </div>
 
-          {/* Running Tournaments + Terminate */}
-          <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-cyan-500/20 font-semibold text-sm text-slate-100">
-              Running Tournaments ({data.runningTournaments.length})
-            </div>
-            {data.runningTournaments.length === 0 ? (
-              <p className="p-5 text-xs text-slate-400">No active tournaments running.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
-                    <tr>
-                      <th className="py-2.5 px-4">Tournament</th>
-                      <th className="py-2.5 px-3">Host (Username · Email)</th>
-                      <th className="py-2.5 px-3">Stage</th>
-                      <th className="py-2.5 px-3 text-right">Humans</th>
-                      <th className="py-2.5 px-3 text-right">Matches</th>
-                      <th className="py-2.5 px-4 text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-cyan-500/15">
-                    {data.runningTournaments.map((t) => (
-                      <tr key={t.id}>
-                        <td className="py-3 px-4">
-                          <div className="font-medium text-slate-100">{t.name}</div>
-                          <div className="text-[11px] text-slate-400">{t.visibility} · Season {t.season}</div>
-                        </td>
-                        <td className="py-3 px-3 text-xs">
-                          <div className="font-mono font-semibold text-slate-100">@{t.creatorUsername}</div>
-                          <div className="text-slate-400">{t.creatorEmail}</div>
-                        </td>
-                        <td className="py-3 px-3 text-xs font-mono text-slate-300 uppercase">{t.status}</td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-xs">{t.humanCount}/10</td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-xs">
-                          {t.completedMatches}/{t.totalMatches}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {confirmTerminateId === t.id ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                disabled={busyId === t.id}
-                                onClick={() => handleTerminate(t.id, t.name)}
-                                className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg disabled:opacity-40"
-                              >
-                                Confirm
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmTerminateId(null)}
-                                className="px-2.5 py-1.5 border border-slate-700 text-slate-300 text-xs font-medium rounded-lg"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmTerminateId(t.id)}
-                              className="px-3 py-1.5 border border-red-500/35 text-red-400 hover:bg-red-500/15 text-xs font-semibold rounded-lg"
-                            >
-                              Terminate
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          {/* All Tournaments (Active & Completed) + Admin Delete */}
+          {(() => {
+            const listAll = data.allTournaments ?? data.runningTournaments;
+            const completedCount = listAll.filter((t) => t.status === 'completed').length;
+            const activeCount = listAll.length - completedCount;
+            const visibleList = listAll.filter((t) =>
+              tournamentFilter === 'all'
+                ? true
+                : tournamentFilter === 'completed'
+                  ? t.status === 'completed'
+                  : t.status !== 'completed',
+            );
+            return (
+              <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-100">
+                      All Tournaments ({listAll.length})
+                    </span>
+                    <div className="inline-flex items-center rounded-lg border border-slate-700 overflow-hidden text-[11px]">
+                      {([
+                        { id: 'all', label: `All (${listAll.length})` },
+                        { id: 'active', label: `Active (${activeCount})` },
+                        { id: 'completed', label: `Completed (${completedCount})` },
+                      ] as const).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setTournamentFilter(f.id)}
+                          className={`px-2.5 py-1 font-semibold transition-colors ${
+                            tournamentFilter === f.id
+                              ? 'bg-cyan-500/25 text-cyan-200'
+                              : 'bg-[#0F192D] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {confirmBulkScope ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-red-300">
+                          Delete {confirmBulkScope === 'completed' ? `${completedCount} completed` : `ALL ${listAll.length}`}?
+                        </span>
+                        <button
+                          type="button"
+                          disabled={bulkBusy}
+                          onClick={() => handleBulkDelete(confirmBulkScope)}
+                          className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg disabled:opacity-40"
+                        >
+                          {bulkBusy ? 'Deleting...' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkScope(null)}
+                          className="px-2.5 py-1.5 border border-slate-700 text-slate-300 text-xs font-medium rounded-lg"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {completedCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkScope('completed')}
+                            className="px-3 py-1.5 border border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 text-xs font-semibold rounded-lg"
+                          >
+                            Delete Completed ({completedCount})
+                          </button>
+                        )}
+                        {listAll.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkScope('all')}
+                            className="px-3 py-1.5 border border-red-500/45 bg-red-500/10 text-red-300 hover:bg-red-500/20 text-xs font-semibold rounded-lg"
+                          >
+                            Delete All ({listAll.length})
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+                {visibleList.length === 0 ? (
+                  <p className="p-5 text-xs text-slate-400">No tournaments match this filter.</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-[#0F192D]/85 border-b border-cyan-500/20 text-xs text-slate-400 text-left">
+                        <tr>
+                          <th className="py-2.5 px-4">Tournament</th>
+                          <th className="py-2.5 px-3">Host (Username · Email)</th>
+                          <th className="py-2.5 px-3">Stage</th>
+                          <th className="py-2.5 px-3 text-right">Humans</th>
+                          <th className="py-2.5 px-3 text-right">Matches</th>
+                          <th className="py-2.5 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-cyan-500/15">
+                        {visibleList.map((t) => (
+                          <tr key={t.id}>
+                            <td className="py-3 px-4">
+                              <div className="font-medium text-slate-100">{t.name}</div>
+                              <div className="text-[11px] text-slate-400">
+                                {t.visibility} · Season {t.season}
+                                {'championCode' in t && t.championCode ? ` · Champ: ${t.championCode}` : ''}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-xs">
+                              <div className="font-mono font-semibold text-slate-100">@{t.creatorUsername}</div>
+                              <div className="text-slate-400">{t.creatorEmail}</div>
+                            </td>
+                            <td className="py-3 px-3 text-xs font-mono uppercase">
+                              <span className={t.status === 'completed' ? 'text-amber-300 font-semibold' : 'text-emerald-300'}>
+                                {t.status}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums text-xs">{t.humanCount}/10</td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums text-xs">
+                              {t.completedMatches}/{t.totalMatches}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {confirmTerminateId === t.id ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    disabled={busyId === t.id}
+                                    onClick={() => handleTerminate(t.id, t.name)}
+                                    className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg disabled:opacity-40"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmTerminateId(null)}
+                                    className="px-2.5 py-1.5 border border-slate-700 text-slate-300 text-xs font-medium rounded-lg"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmTerminateId(t.id)}
+                                  className="px-3 py-1.5 border border-red-500/35 text-red-400 hover:bg-red-500/15 text-xs font-semibold rounded-lg"
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
 
           <div className="bg-[#142038] border border-cyan-500/20 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-cyan-500/20 font-semibold text-sm">Moderation Reports</div>

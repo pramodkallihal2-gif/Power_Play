@@ -27,7 +27,7 @@ import {
 } from './src/db/schema.ts';
 import { requireAuth, optionalAuth, requireAdmin, type AuthRequest } from './src/middleware/auth.ts';
 import { ensureSeedData } from './src/server/seed-db.ts';
-import { broadcastRoom, broadcastRoomToUsers, broadcastUser, getGlobalOnlineUserCount, getGlobalOnlineUserIds, getRoomOnlineUsers, initWebSocketServer } from './src/server/ws-hub.ts';
+import { broadcastRoom, broadcastRoomToUsers, broadcastUser, getGlobalOnlineUserCount, getGlobalOnlineUserIds, getRoomOnlineUsers, initWebSocketServer, registerUserJoinHook } from './src/server/ws-hub.ts';
 import { selectAiRetentions } from './src/server/ai-manager.ts';
 import { ensureExtraSchema } from './src/server/whatsapp-service.ts';
 import {
@@ -38,9 +38,11 @@ import {
   triggerWhatsappTakeoverReminder,
 } from './src/server/takeover-reminder-service.ts';
 import {
+  approveAndStartMegaAuction,
   completeAuctionAndScheduleLeague,
   fastForwardAuctionAi,
   getAuctionSnapshot,
+  handleUserRejoinedAuction,
   initializeMegaAuction,
   passAuctionLot,
   placeAuctionBid,
@@ -80,7 +82,11 @@ dotenv.config();
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  // Let /api/audio/:kind use its own larger JSON limit so 3.8 MB+ videos and audio clips are never rejected with 413
+  if (req.path.startsWith('/api/audio/')) return next();
+  express.json({ limit: '1mb' })(req, res, next);
+});
 
 // Helper to parse numeric ID params cleanly
 function parseId(val: string): number | null {
@@ -96,7 +102,7 @@ app.get('/api/health', (_req, res) => {
 // ========================
 // CUSTOM VICTORY / LOSING AUDIO & WINNER GLIMPSE MEDIA
 // ========================
-const ALLOWED_AUDIO_KINDS = new Set(['victory_anthem', 'defeat_sting', 'winner_glimpse']);
+const ALLOWED_AUDIO_KINDS = new Set(['victory_anthem', 'defeat_sting', 'winner_glimpse', 'champion_audio']);
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/mpeg',
   'audio/mp3',
@@ -116,7 +122,38 @@ const ALLOWED_GLIMPSE_MIMES = new Set([
   'image/gif',
   'video/mp4',
   'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+  'video/3gpp',
+  'video/3gpp2',
+  'video/mpeg',
+  'video/x-matroska',
+  'video/x-msvideo',
+  'video/ogg',
 ]);
+
+function inferGlimpseMimeFromName(filename: string): string | null {
+  const ext = filename.toLowerCase().split('.').pop() ?? '';
+  switch (ext) {
+    case 'png': return 'image/png';
+    case 'jpg':
+    case 'jpeg': return 'image/jpeg';
+    case 'webp': return 'image/webp';
+    case 'gif': return 'image/gif';
+    case 'mp4': return 'video/mp4';
+    case 'webm': return 'video/webm';
+    case 'mov': return 'video/quicktime';
+    case 'm4v': return 'video/x-m4v';
+    case '3gp': return 'video/3gpp';
+    case '3g2': return 'video/3gpp2';
+    case 'mpeg':
+    case 'mpg': return 'video/mpeg';
+    case 'mkv': return 'video/x-matroska';
+    case 'avi': return 'video/x-msvideo';
+    case 'ogv': return 'video/ogg';
+    default: return null;
+  }
+}
 
 app.get('/api/audio/meta', async (_req, res) => {
   try {
@@ -131,6 +168,7 @@ app.get('/api/audio/meta', async (_req, res) => {
       victory_anthem: null,
       defeat_sting: null,
       winner_glimpse: null,
+      champion_audio: null,
     };
     for (const r of rows) {
       if (ALLOWED_AUDIO_KINDS.has(r.key)) {
@@ -166,9 +204,33 @@ app.get('/api/audio/:kind', async (req, res) => {
       return;
     }
     const buf = Buffer.from(rows[0].data_base64, 'base64');
+    const total = buf.length;
     res.setHeader('Content-Type', rows[0].mime_type);
-    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-cache');
+
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!m) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      const chunk = buf.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(chunk.length));
+      res.send(chunk);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(total));
     res.send(buf);
   } catch (err) {
     console.error('Audio stream failed:', err);
@@ -178,7 +240,7 @@ app.get('/api/audio/:kind', async (req, res) => {
 
 app.post(
   '/api/audio/:kind',
-  express.json({ limit: '12mb' }),
+  express.json({ limit: '40mb' }),
   requireAuth,
   requireAdmin,
   async (req: AuthRequest, res) => {
@@ -190,7 +252,7 @@ app.post(
       }
       const schema = z.object({
         filename: z.string().min(1).max(120),
-        mimeType: z.string().min(3).max(60),
+        mimeType: z.string().max(80).optional().default(''),
         dataBase64: z.string().min(16),
       });
       const parsed = schema.safeParse(req.body);
@@ -198,21 +260,25 @@ app.post(
         res.status(400).json({ error: 'Invalid media upload payload.' });
         return;
       }
-      const mime = parsed.data.mimeType.toLowerCase().split(';')[0].trim();
       const isGlimpse = kind === 'winner_glimpse';
+      let mime = (parsed.data.mimeType || '').toLowerCase().split(';')[0].trim();
+      if (isGlimpse && (!mime || mime === 'application/octet-stream' || !ALLOWED_GLIMPSE_MIMES.has(mime))) {
+        const inferred = inferGlimpseMimeFromName(parsed.data.filename);
+        if (inferred) mime = inferred;
+      }
       if (isGlimpse ? !ALLOWED_GLIMPSE_MIMES.has(mime) : !ALLOWED_AUDIO_MIMES.has(mime)) {
         res.status(400).json({
           error: isGlimpse
-            ? 'Unsupported format. Please upload PNG, JPG, WebP, GIF, MP4, or WebM.'
+            ? 'Unsupported format. Please upload PNG, JPG, WebP, GIF, MP4, MOV, WebM, M4V, 3GP, MKV, AVI, or OGV.'
             : 'Unsupported audio format. Please upload MP3, WAV, OGG, M4A, AAC, or WebM.',
         });
         return;
       }
       const cleanedBase64 = parsed.data.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
       const approxBytes = Math.floor((cleanedBase64.length * 3) / 4);
-      const maxBytes = isGlimpse ? 8 * 1024 * 1024 : 6 * 1024 * 1024;
+      const maxBytes = isGlimpse ? 25 * 1024 * 1024 : kind === 'champion_audio' ? 10 * 1024 * 1024 : 6 * 1024 * 1024;
       if (approxBytes > maxBytes) {
-        res.status(400).json({ error: `File is too large (max ${isGlimpse ? 8 : 6} MB).` });
+        res.status(400).json({ error: `File is too large (max ${isGlimpse ? 25 : kind === 'champion_audio' ? 10 : 6} MB).` });
         return;
       }
       const safeFilename = parsed.data.filename.replace(/[^\w.\- ()]/g, '_').slice(0, 120);
@@ -950,8 +1016,18 @@ app.post('/api/tournaments/:id/delete-request', requireAuth, async (req: AuthReq
       res.status(404).json({ error: 'Tournament not found.' });
       return;
     }
-    if (t.creatorId !== req.dbUser!.id) {
+    if (t.creatorId !== req.dbUser!.id && req.dbUser!.role !== 'admin') {
       res.status(403).json({ error: 'Only the tournament host can request deletion.' });
+      return;
+    }
+
+    if (req.dbUser!.role === 'admin') {
+      broadcastRoom(`tournament:${tid}`, 'tournament_deleted', {
+        tournamentId: tid,
+        reason: 'Deleted by platform administrator.',
+      });
+      await db.delete(tournaments).where(eq(tournaments.id, tid));
+      res.json({ deleted: true });
       return;
     }
 
@@ -1526,6 +1602,25 @@ app.get('/api/tournaments/:id/auction', optionalAuth, async (req: AuthRequest, r
   } catch (err) {
     console.error('Auction fetch failed:', err);
     res.status(500).json({ error: 'Failed to load auction state.' });
+  }
+});
+
+app.post('/api/tournaments/:id/auction/start', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const tid = parseId(req.params.id);
+    if (!tid) {
+      res.status(400).json({ error: 'Invalid tournament ID.' });
+      return;
+    }
+    const [t] = await db.select().from(tournaments).where(eq(tournaments.id, tid)).limit(1);
+    if (!t || t.creatorId !== req.dbUser!.id) {
+      res.status(403).json({ error: 'Only the tournament creator can approve and start the Mega Auction.' });
+      return;
+    }
+    const updated = await approveAndStartMegaAuction(tid);
+    res.json({ started: true, status: updated.status });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start Mega Auction.' });
   }
 });
 
@@ -2556,11 +2651,46 @@ app.get('/api/tournaments/:id/stats', optionalAuth, async (req: AuthRequest, res
     const bestEconomy =
       (econQualified.length > 0 ? econQualified : allBowlWithEcon).sort((a, b) => a.economy - b.economy || b.wickets - a.wickets)[0] ?? null;
 
+    const playerOfTheTournament =
+      [...rows]
+        .filter((r) => r.runs > 0 || r.wickets > 0 || r.ballsFaced > 0 || r.ballsBowled > 0)
+        .map((r) => {
+          const strikeRate = r.ballsFaced > 0 ? Number(((r.runs / r.ballsFaced) * 100).toFixed(1)) : 0;
+          const economy = r.ballsBowled > 0 ? Number((r.runsConceded / (r.ballsBowled / 6)).toFixed(2)) : 0;
+          const srBonus = r.ballsFaced >= 12 ? Math.max(0, Math.round((strikeRate - 120) / 10)) : 0;
+          const econBonus = r.ballsBowled >= 12 ? Math.max(0, Math.round((8.5 - economy) * 4)) : 0;
+          const mvpPoints = r.runs + r.fours + r.sixes * 2 + r.wickets * 25 + srBonus + econBonus;
+          return {
+            playerId: r.playerId,
+            playerName: r.playerName,
+            role: r.role,
+            franchiseCode: r.franchiseCode,
+            matches: r.matches,
+            runs: r.runs,
+            ballsFaced: r.ballsFaced,
+            fours: r.fours,
+            sixes: r.sixes,
+            strikeRate,
+            wickets: r.wickets,
+            ballsBowled: r.ballsBowled,
+            runsConceded: r.runsConceded,
+            economy,
+            mvpPoints,
+          };
+        })
+        .sort(
+          (a, b) =>
+            b.mvpPoints - a.mvpPoints ||
+            b.runs + b.wickets * 20 - (a.runs + a.wickets * 20) ||
+            b.matches - a.matches,
+        )[0] ?? null;
+
     const awards = {
       orangeCap: batting[0] ?? null,
       purpleCap: bowling[0] ?? null,
       bestStrikeRate,
       bestEconomy,
+      playerOfTheTournament,
     };
 
     res.json({ batting, bowling, awards });
@@ -3138,14 +3268,16 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
         };
       });
 
-    const runningTournaments = allTournaments
-      .filter((t) => t.status !== 'completed')
+    const allTournamentRows = [...allTournaments]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .map((t) => {
         const creator = userMap.get(t.creatorId);
         const tTeams = allTeams.filter((tm) => tm.tournamentId === t.id);
         const tMatches = allMatches.filter((m) => m.tournamentId === t.id);
         const completedMatches = tMatches.filter((m) => m.status === 'completed').length;
         const humanCount = tTeams.filter((tm) => !tm.isAi && tm.ownerUserId !== null).length;
+        const champTeam = t.championTeamId ? teamMap.get(t.championTeamId) : null;
+        const champFranchise = champTeam ? franchiseMap.get(champTeam.franchiseId) : null;
         return {
           id: t.id,
           name: t.name,
@@ -3158,9 +3290,14 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
           humanCount,
           completedMatches,
           totalMatches: tMatches.length,
+          championCode: champFranchise?.code ?? null,
+          championName: champFranchise?.name ?? null,
           createdAt: t.createdAt,
         };
       });
+
+    const runningTournaments = allTournamentRows.filter((t) => t.status !== 'completed');
+    const completedTournamentsCount = allTournamentRows.filter((t) => t.status === 'completed').length;
 
     const onlineCount = Math.max(
       getGlobalOnlineUserCount(),
@@ -3172,9 +3309,11 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
       reports: reportList,
       activeMatches,
       runningTournaments,
+      allTournaments: allTournamentRows,
       counts: {
         totalUsers: userCountRows[0]?.count ?? enrichedUsers.length,
         tournaments: allTournaments.length,
+        completedTournaments: completedTournamentsCount,
         players: pCount[0]?.count ?? 0,
         matches: allMatches.length,
         activeMatches: activeMatches.length,
@@ -3201,13 +3340,44 @@ app.delete('/api/admin/tournaments/:id', requireAuth, requireAdmin, async (req, 
     }
     broadcastRoom(`tournament:${tid}`, 'tournament_deleted', {
       tournamentId: tid,
-      reason: 'Terminated by platform administrator.',
+      reason: 'Deleted by platform administrator.',
     });
     await db.delete(tournaments).where(eq(tournaments.id, tid));
-    res.json({ terminated: true, tournamentId: tid });
+    res.json({ terminated: true, deleted: true, tournamentId: tid });
   } catch (err) {
-    console.error('Admin terminate tournament failed:', err);
-    res.status(500).json({ error: 'Failed to terminate tournament.' });
+    console.error('Admin delete tournament failed:', err);
+    res.status(500).json({ error: 'Failed to delete tournament.' });
+  }
+});
+
+app.post('/api/admin/tournaments/bulk-delete', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const scope = req.body?.scope === 'all' ? 'all' : req.body?.scope === 'completed' ? 'completed' : null;
+    if (!scope) {
+      res.status(400).json({ error: 'Invalid delete scope. Use "completed" or "all".' });
+      return;
+    }
+    const targets =
+      scope === 'completed'
+        ? await db.select({ id: tournaments.id }).from(tournaments).where(eq(tournaments.status, 'completed'))
+        : await db.select({ id: tournaments.id }).from(tournaments);
+    for (const row of targets) {
+      broadcastRoom(`tournament:${row.id}`, 'tournament_deleted', {
+        tournamentId: row.id,
+        reason: 'Deleted by platform administrator.',
+      });
+    }
+    if (targets.length > 0) {
+      if (scope === 'completed') {
+        await db.delete(tournaments).where(eq(tournaments.status, 'completed'));
+      } else {
+        await db.delete(tournaments);
+      }
+    }
+    res.json({ deletedCount: targets.length, scope });
+  } catch (err) {
+    console.error('Admin bulk delete tournaments failed:', err);
+    res.status(500).json({ error: 'Failed to delete tournaments.' });
   }
 });
 
@@ -3279,9 +3449,14 @@ async function startServer() {
 
   await ensureExtraSchema();
 
+  // Immediately end AI proxy control, auto-resume paused auctions, and notify returning owners
+  registerUserJoinHook((userId, room) => {
+    handleUserRejoinedAuction(userId, room).catch(() => {});
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`POWERPLAY server running on http://0.0.0.0:${PORT}`);
-    // Automatically settle expired auction lots & run 20s WhatsApp reminder sweeps (Retention & Auction ONLY — never matches)
+    // Automatically settle expired auction lots & run 20s in-web reminder sweeps (Retention & Auction ONLY — never matches)
     setInterval(() => {
       sweepExpiredAuctionLots().catch(() => {});
       sweepRetentionTakeovers(async (tid) => {

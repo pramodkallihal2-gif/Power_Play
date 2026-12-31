@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, Copy, MessageCircle, Send, Sparkles, Trophy, X } from 'lucide-react';
+import { Award, Check, Copy, MessageCircle, Send, Sparkles, Trophy, Volume2, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useVoice } from '../context/VoiceContext.tsx';
 import { apiJson } from '../lib/firebase.ts';
 import { formatNrr, formatStage } from '../lib/format.ts';
-import { getWinnerGlimpseInfo, playNotifySound, refreshCustomAudioMeta, stopCustomAudio } from '../lib/notify-sound.ts';
+import { getWinnerGlimpseInfo, refreshCustomAudioMeta, stopAllAudio } from '../lib/notify-sound.ts';
 import { useSocketRoom } from '../hooks/useSocketRoom.ts';
 import { FranchiseBadge } from '../components/FranchiseBadge.tsx';
 import { RetentionPanel } from '../components/RetentionPanel.tsx';
@@ -70,9 +70,13 @@ export function TournamentHubPage({
   const [unlockCode, setUnlockCode] = useState(inviteCodeFromUrl ?? '');
   const [activeCode, setActiveCode] = useState(inviteCodeFromUrl ?? '');
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmAdminDeleteOpen, setConfirmAdminDeleteOpen] = useState(false);
   const [winnerGlimpse, setWinnerGlimpse] = useState<ReturnType<typeof getWinnerGlimpseInfo>>(null);
+  const [glimpseVideoFailed, setGlimpseVideoFailed] = useState(false);
+  const [glimpseVideoMuted, setGlimpseVideoMuted] = useState(false);
   const [showGlimpseModal, setShowGlimpseModal] = useState(false);
   const glimpseAutoShownRef = useRef<string | null>(null);
+  const hubVideoRef = useRef<HTMLVideoElement | null>(null);
   const [stats, setStats] = useState<{
     batting: Array<{ playerId: number; playerName: string; franchiseCode: string; matches: number; runs: number; ballsFaced: number; strikeRate: number; fours: number; sixes: number }>;
     bowling: Array<{ playerId: number; playerName: string; franchiseCode: string; matches: number; wickets: number; ballsBowled: number; runsConceded: number; economy: number }>;
@@ -186,13 +190,12 @@ export function TournamentHubPage({
         .catch(() => {});
     }
     if (data?.tournament.status === 'completed') {
+      // Strictly NO automatic audio for Final / completed tournament — Winner Glimpse plays directly
+      stopAllAudio();
       void refreshCustomAudioMeta().then(() => {
         const wg = getWinnerGlimpseInfo();
         setWinnerGlimpse(wg);
         const key = `${tournamentId}:${data.tournament.championTeamId ?? ''}`;
-        const isWinner =
-          Boolean(data.tournament.championTeamId) &&
-          data.myTeam?.id === data.tournament.championTeamId;
         const alreadyShownKey = `powerplay_glimpse_seen_${key}`;
         let alreadySeen = false;
         try {
@@ -200,19 +203,32 @@ export function TournamentHubPage({
         } catch {
           // ignore
         }
-        if (isWinner && !alreadySeen && glimpseAutoShownRef.current !== key) {
+        if (!alreadySeen && glimpseAutoShownRef.current !== key) {
           glimpseAutoShownRef.current = key;
+          setGlimpseVideoFailed(false);
           setShowGlimpseModal(true);
-          playNotifySound('victory_anthem');
-          try {
-            window.sessionStorage.setItem(alreadyShownKey, '1');
-          } catch {
-            // ignore
-          }
         }
       });
     }
-  }, [tab, tournamentId, data?.tournament.status, data?.tournament.championTeamId, data?.myTeam?.id]);
+  }, [tab, tournamentId, data?.tournament.status, data?.tournament.championTeamId]);
+
+  // Attempt unmuted autoplay for Winner Glimpse video, falling back to muted autoplay so it always starts
+  useEffect(() => {
+    if (!showGlimpseModal || !winnerGlimpse?.mimeType.startsWith('video/')) return;
+    const vid = hubVideoRef.current;
+    if (!vid) return;
+    stopAllAudio();
+    vid.muted = false;
+    setGlimpseVideoMuted(false);
+    const p = vid.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        vid.muted = true;
+        setGlimpseVideoMuted(true);
+        vid.play().catch(() => {});
+      });
+    }
+  }, [showGlimpseModal, winnerGlimpse?.url, winnerGlimpse?.mimeType]);
 
   useSocketRoom(`tournament:${tournamentId}`, dbUser?.id, (msg) => {
     if (msg.type === 'tournament_deleted') {
@@ -449,6 +465,20 @@ export function TournamentHubPage({
     }
   };
 
+  const handleAdminDeleteTournament = async () => {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      await apiJson(`/api/admin/tournaments/${tournament.id}`, { method: 'DELETE' });
+      setConfirmAdminDeleteOpen(false);
+      onNavigate('/');
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Unable to delete tournament.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const teamMap = new Map(teams.map((t) => [t.team.id, t]));
 
   const tabs: Array<{ id: HubTab; label: string }> = [
@@ -518,7 +548,33 @@ export function TournamentHubPage({
                 {myTeam.aiTakeoverActive ? 'AI Managing (Resume)' : 'Enable AI Takeover'}
               </button>
             )}
-            {isCreator && !tournament.deleteRequest && (
+            {dbUser?.role === 'admin' ? (
+              !confirmAdminDeleteOpen ? (
+                <button
+                  onClick={() => setConfirmAdminDeleteOpen(true)}
+                  className="px-3 min-h-[38px] rounded-lg text-xs font-semibold border border-red-500/45 bg-red-500/10 text-red-300 hover:bg-red-500/20 whitespace-nowrap"
+                >
+                  Admin Delete
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    disabled={busy}
+                    onClick={handleAdminDeleteTournament}
+                    className="px-3 min-h-[38px] rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-700 text-white whitespace-nowrap disabled:opacity-40"
+                  >
+                    Confirm Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAdminDeleteOpen(false)}
+                    className="px-3 min-h-[38px] rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800/80 whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )
+            ) : isCreator && !tournament.deleteRequest && (
               !confirmDeleteOpen ? (
                 <button
                   onClick={() => setConfirmDeleteOpen(true)}
@@ -599,155 +655,370 @@ export function TournamentHubPage({
         })()}
 
         {/* Champion Banner */}
-        {championTeam && (
-          <div className="p-5 rounded-xl bg-[#111C33] border border-amber-400/35 text-white space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <Trophy className="w-7 h-7 text-amber-400 shrink-0" />
-                <div>
-                  <p className="text-xs text-amber-300 uppercase tracking-wider font-semibold">
-                    Tournament Champion {myTeam?.id === championTeam.team.id ? '· That’s You!' : ''}
-                  </p>
-                  <p className="text-xl font-bold">{championTeam.franchise.name}</p>
+        {championTeam && (() => {
+          const otherTeams = standings.filter((t) => t.team.id !== championTeam.team.id);
+          const orderedFinalTeams = [championTeam, ...otherTeams];
+          return (
+            <div className="p-5 rounded-xl bg-[#111C33] border border-amber-400/35 text-white space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <Trophy className="w-8 h-8 text-amber-400 shrink-0" />
+                  <div>
+                    <p className="text-xs text-amber-300 uppercase tracking-wider font-semibold">
+                      Tournament Champion {myTeam?.id === championTeam.team.id ? '· That’s You!' : ''}
+                    </p>
+                    <p className="text-xl sm:text-2xl font-extrabold">
+                      {championTeam.franchise.name} — Season {tournament.season} Champions!
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowGlimpseModal(true);
-                    playNotifySound('victory_anthem');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  View Winner Glimpse
-                </button>
-                <FranchiseBadge
-                  code={championTeam.franchise.code}
-                  primaryColor={championTeam.franchise.primaryColor}
-                  textColor={championTeam.franchise.textColor}
-                  size="md"
-                />
-              </div>
-            </div>
-
-            {winnerGlimpse && (
-              <div
-                onClick={() => {
-                  setShowGlimpseModal(true);
-                  playNotifySound('victory_anthem');
-                }}
-                className="rounded-xl overflow-hidden border border-amber-400/40 bg-black/50 max-h-64 cursor-pointer relative group"
-              >
-                {winnerGlimpse.mimeType.startsWith('video/') ? (
-                  <video
-                    src={winnerGlimpse.url}
-                    autoPlay
-                    muted
-                    loop
-                    playsInline
-                    className="w-full max-h-64 object-cover"
-                  />
-                ) : (
-                  <img
-                    src={winnerGlimpse.url}
-                    alt={`${championTeam.franchise.name} Champion Glimpse`}
-                    className="w-full max-h-64 object-cover"
-                  />
-                )}
-              </div>
-            )}
-
-            {showGlimpseModal && (
-              <div
-                className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
-                onClick={() => {
-                  stopCustomAudio();
-                  setShowGlimpseModal(false);
-                }}
-              >
-                <div
-                  className="relative w-full max-w-2xl rounded-2xl border border-amber-400/50 bg-[#0D1628] shadow-2xl overflow-hidden"
-                  onClick={(e) => e.stopPropagation()}
-                >
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      stopCustomAudio();
-                      setShowGlimpseModal(false);
+                      stopAllAudio();
+                      setGlimpseVideoFailed(false);
+                      setShowGlimpseModal(true);
                     }}
-                    className="absolute top-3 right-3 z-10 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white"
-                    aria-label="Close winner glimpse"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
                   >
-                    <X className="w-4 h-4" />
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Watch Winner Glimpse
                   </button>
-                  <div className="p-5 sm:p-6 bg-gradient-to-br from-amber-500/20 via-[#0D1628] to-emerald-500/15 text-center space-y-4">
-                    <div className="flex flex-col items-center gap-2">
-                      <Trophy className="w-10 h-10 text-amber-300" />
-                      <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-amber-300">
-                        {tournament.name} · Champions
-                      </p>
-                      <h2 className="text-2xl sm:text-3xl font-extrabold text-white">
-                        {championTeam.franchise.name}
-                      </h2>
-                      <p className="text-xs text-slate-300">
-                        {myTeam?.id === championTeam.team.id
-                          ? 'Congratulations Champion! Enjoy your victory glimpse.'
-                          : `Season ${tournament.season} Trophy Winner`}
-                      </p>
-                    </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab('stats')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-500/20 border border-cyan-400/40 hover:bg-cyan-500/30 text-cyan-100 text-xs font-semibold"
+                  >
+                    Stats &amp; MVP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('standings')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 border border-white/20 hover:bg-white/20 text-slate-100 text-xs font-semibold"
+                  >
+                    Points Table
+                  </button>
+                  <FranchiseBadge
+                    code={championTeam.franchise.code}
+                    primaryColor={championTeam.franchise.primaryColor}
+                    textColor={championTeam.franchise.textColor}
+                    size="md"
+                  />
+                </div>
+              </div>
 
-                    {winnerGlimpse ? (
-                      <div className="rounded-xl overflow-hidden border border-amber-400/45 bg-black/70">
-                        {winnerGlimpse.mimeType.startsWith('video/') ? (
-                          <video
-                            src={winnerGlimpse.url}
-                            autoPlay
-                            controls
-                            loop
-                            playsInline
-                            className="w-full max-h-[55vh] object-contain bg-black"
-                          />
-                        ) : (
-                          <img
-                            src={winnerGlimpse.url}
-                            alt={`${championTeam.franchise.name} Victory Glimpse`}
-                            className="w-full max-h-[55vh] object-contain bg-black"
-                          />
-                        )}
-                      </div>
-                    ) : (
-                      <div className="py-10 px-6 rounded-xl border border-amber-400/35 bg-amber-500/10 space-y-2">
-                        <Sparkles className="w-8 h-8 text-amber-300 mx-auto" />
-                        <p className="text-lg font-bold text-amber-100">
-                          {championTeam.franchise.code} lifted the cup!
+              {winnerGlimpse && (
+                <div
+                  onClick={() => {
+                    stopAllAudio();
+                    setGlimpseVideoFailed(false);
+                    setShowGlimpseModal(true);
+                  }}
+                  className="rounded-xl overflow-hidden border border-amber-400/40 bg-black/50 max-h-64 cursor-pointer relative group"
+                >
+                  {winnerGlimpse.mimeType.startsWith('video/') ? (
+                    glimpseVideoFailed ? (
+                      <div className="p-6 text-center bg-gradient-to-br from-amber-500/15 to-emerald-500/10 space-y-2">
+                        <Sparkles className="w-7 h-7 text-amber-300 mx-auto" />
+                        <p className="text-sm font-bold text-amber-100">
+                          {championTeam.franchise.name} — Season {tournament.season} Champions!
                         </p>
                         <p className="text-xs text-slate-300">
-                          Admin can upload a custom celebration image, GIF, or short video in Administration → Winner Glimpse.
+                          This browser could not preview the uploaded video codec. View Stats, Points Table, and Player of the Tournament below.
                         </p>
                       </div>
-                    )}
+                    ) : (
+                      <video
+                        src={winnerGlimpse.url}
+                        autoPlay
+                        muted
+                        loop
+                        playsInline
+                        preload="metadata"
+                        onError={() => setGlimpseVideoFailed(true)}
+                        className="w-full max-h-64 object-cover"
+                      />
+                    )
+                  ) : (
+                    <img
+                      src={winnerGlimpse.url}
+                      alt={`${championTeam.franchise.name} Champion Glimpse`}
+                      className="w-full max-h-64 object-cover"
+                    />
+                  )}
+                </div>
+              )}
 
-                    <div className="flex justify-center pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          stopCustomAudio();
-                          setShowGlimpseModal(false);
-                        }}
-                        className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold"
+              {/* All Participating Teams shown after Champion with Champion Name in Title */}
+              <div className="pt-4 border-t border-white/10 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs sm:text-sm font-bold text-amber-200 uppercase tracking-wide">
+                    All Teams in Tournament · After Champions {championTeam.franchise.name}
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {orderedFinalTeams.length} Teams
+                  </span>
+                </div>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  {orderedFinalTeams.map((tm, idx) => {
+                    const isChamp = tm.team.id === championTeam.team.id;
+                    return (
+                      <div
+                        key={tm.team.id}
+                        className={`p-3 rounded-xl border flex flex-col gap-2 ${
+                          isChamp
+                            ? 'bg-amber-500/15 border-amber-400/50'
+                            : 'bg-white/5 border-white/10'
+                        }`}
                       >
-                        Close Celebration
-                      </button>
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-[11px] font-mono font-bold ${
+                              isChamp ? 'text-amber-300' : 'text-slate-400'
+                            }`}
+                          >
+                            {isChamp ? 'CHAMPION #1' : `#${idx + 1}`}
+                          </span>
+                          <FranchiseBadge
+                            code={tm.franchise.code}
+                            primaryColor={tm.franchise.primaryColor}
+                            textColor={tm.franchise.textColor}
+                            size="sm"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white truncate">{tm.franchise.name}</p>
+                          <p className="text-[11px] text-slate-300 truncate">
+                            {tm.team.isAi ? 'AI Manager' : tm.owner ? `@${tm.owner.username}` : 'Owner'}
+                          </p>
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-300 pt-1 border-t border-white/10">
+                          <span>{tm.team.won}W–{tm.team.lost}L</span>
+                          <span className={isChamp ? 'text-amber-200 font-bold' : 'text-cyan-200 font-semibold'}>
+                            {tm.team.points} pts · {formatNrr(tm.team.nrr)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {showGlimpseModal && (() => {
+                const dismissGlimpse = (nextTab?: HubTab) => {
+                  const key = `${tournamentId}:${tournament.championTeamId ?? ''}`;
+                  try {
+                    window.sessionStorage.setItem(`powerplay_glimpse_seen_${key}`, '1');
+                  } catch {
+                    // ignore
+                  }
+                  setShowGlimpseModal(false);
+                  if (nextTab) setTab(nextTab);
+                };
+                return (
+                <div
+                  className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm overflow-y-auto"
+                  onClick={() => dismissGlimpse()}
+                >
+                  <div
+                    className="relative w-full max-w-3xl rounded-2xl border border-amber-400/50 bg-[#0D1628] shadow-2xl overflow-hidden my-auto"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => dismissGlimpse()}
+                      className="absolute top-3 right-3 z-10 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white"
+                      aria-label="Exit winner glimpse"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                    <div className="p-5 sm:p-6 bg-gradient-to-br from-amber-500/20 via-[#0D1628] to-emerald-500/15 text-center space-y-4 max-h-[88vh] overflow-y-auto">
+                      <div className="flex flex-col items-center gap-2">
+                        <Trophy className="w-10 h-10 text-amber-300" />
+                        <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-amber-300">
+                          {tournament.name} · Champions
+                        </p>
+                        <h2 className="text-2xl sm:text-3xl font-extrabold text-white">
+                          {championTeam.franchise.name}
+                        </h2>
+                        <p className="text-xs text-slate-300">
+                          {myTeam?.id === championTeam.team.id
+                            ? `Congratulations ${championTeam.franchise.name}! Enjoy your winning glimpse.`
+                            : `Season ${tournament.season} Trophy Winner`}
+                        </p>
+                      </div>
+
+                      {winnerGlimpse && !(winnerGlimpse.mimeType.startsWith('video/') && glimpseVideoFailed) ? (
+                        <div className="relative rounded-xl overflow-hidden border border-amber-400/45 bg-black/70">
+                          {winnerGlimpse.mimeType.startsWith('video/') ? (
+                            <>
+                              <video
+                                ref={hubVideoRef}
+                                src={winnerGlimpse.url}
+                                autoPlay
+                                controls
+                                loop
+                                playsInline
+                                muted={glimpseVideoMuted}
+                                onError={() => setGlimpseVideoFailed(true)}
+                                className="w-full max-h-[45vh] object-contain bg-black"
+                              />
+                              {glimpseVideoMuted && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const vid = hubVideoRef.current;
+                                    if (vid) {
+                                      vid.muted = false;
+                                      setGlimpseVideoMuted(false);
+                                      vid.play().catch(() => {});
+                                    }
+                                  }}
+                                  className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold shadow"
+                                >
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                  Tap for Video Sound
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <img
+                              src={winnerGlimpse.url}
+                              alt={`${championTeam.franchise.name} Victory Glimpse`}
+                              className="w-full max-h-[45vh] object-contain bg-black"
+                            />
+                          )}
+                        </div>
+                      ) : (
+                        <div className="py-8 px-6 rounded-xl border border-amber-400/35 bg-amber-500/10 space-y-2">
+                          <Sparkles className="w-8 h-8 text-amber-300 mx-auto" />
+                          <p className="text-lg font-bold text-amber-100">
+                            {championTeam.franchise.name} lifted the trophy!
+                          </p>
+                          <p className="text-xs text-slate-300">
+                            {glimpseVideoFailed
+                              ? 'This browser could not decode the uploaded video format.'
+                              : 'Exit below to view tournament stats, points table, and Player of the Tournament.'}
+                          </p>
+                        </div>
+                      )}
+
+                      {stats.awards?.playerOfTheTournament && (
+                        <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/45 flex flex-wrap items-center justify-between gap-2 text-left">
+                          <div className="flex items-center gap-2.5">
+                            <Award className="w-5 h-5 text-amber-300 shrink-0" />
+                            <div>
+                              <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                Player of the Tournament
+                              </p>
+                              <p className="text-sm font-extrabold text-white">
+                                {stats.awards.playerOfTheTournament.playerName}{' '}
+                                <span className="text-xs font-mono font-normal text-amber-200">
+                                  ({stats.awards.playerOfTheTournament.franchiseCode})
+                                </span>
+                              </p>
+                            </div>
+                          </div>
+                          <p className="text-[11px] font-mono text-slate-200 tabular-nums">
+                            {stats.awards.playerOfTheTournament.runs} runs · {stats.awards.playerOfTheTournament.wickets} wkts · {stats.awards.playerOfTheTournament.mvpPoints} MVP pts
+                          </p>
+                        </div>
+                      )}
+
+                      {/* All Tournament Teams Shown After Champion */}
+                      <div className="text-left space-y-2 pt-2 border-t border-white/10">
+                        <p className="text-xs font-bold uppercase tracking-wide text-amber-200">
+                          Final Teams Standings · After {championTeam.franchise.name}
+                        </p>
+                        <div className="grid sm:grid-cols-2 gap-2">
+                          {orderedFinalTeams.map((tm, idx) => (
+                            <div
+                              key={`modal-${tm.team.id}`}
+                              className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                                tm.team.id === championTeam.team.id
+                                  ? 'bg-amber-500/15 border-amber-400/45'
+                                  : 'bg-white/5 border-white/10'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="font-mono font-bold text-amber-300 w-5 shrink-0">
+                                  #{idx + 1}
+                                </span>
+                                <FranchiseBadge
+                                  code={tm.franchise.code}
+                                  primaryColor={tm.franchise.primaryColor}
+                                  textColor={tm.franchise.textColor}
+                                  size="sm"
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-white truncate">{tm.franchise.name}</p>
+                                  <p className="text-[10px] text-slate-300 truncate">
+                                    {tm.team.isAi ? 'AI' : tm.owner ? `@${tm.owner.username}` : 'Owner'}
+                                  </p>
+                                </div>
+                              </div>
+                              <span className="font-mono text-[11px] text-cyan-200 shrink-0 tabular-nums">
+                                {tm.team.won}W–{tm.team.lost}L · {tm.team.points} pts
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap justify-center gap-2.5 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => dismissGlimpse('stats')}
+                          className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold"
+                        >
+                          Stats &amp; Player of Tournament
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissGlimpse('standings')}
+                          className="px-4 py-2.5 rounded-xl bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-cyan-100 text-xs sm:text-sm font-semibold"
+                        >
+                          Points Table
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissGlimpse()}
+                          className="px-5 py-2.5 rounded-xl border border-slate-600 hover:bg-slate-800 text-slate-200 text-xs sm:text-sm font-semibold"
+                        >
+                          Exit View
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
-            )}
+                );
+              })()}
 
             {stats.awards && (
-              <div className="pt-4 border-t border-white/10 grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="pt-4 border-t border-white/10 space-y-3">
+                {stats.awards.playerOfTheTournament && (
+                  <div className="p-4 rounded-xl bg-gradient-to-r from-amber-500/20 via-amber-400/10 to-emerald-500/15 border border-amber-400/45 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <Award className="w-7 h-7 text-amber-300 shrink-0" />
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                          Player of the Tournament (MVP)
+                        </p>
+                        <p className="text-base sm:text-lg font-extrabold text-white">
+                          {stats.awards.playerOfTheTournament.playerName}{' '}
+                          <span className="text-xs font-mono font-normal text-amber-200">
+                            · {stats.awards.playerOfTheTournament.franchiseCode}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                    <p className="text-xs font-mono tabular-nums text-amber-100">
+                      {stats.awards.playerOfTheTournament.runs} runs · {stats.awards.playerOfTheTournament.wickets} wkts · {stats.awards.playerOfTheTournament.mvpPoints} MVP pts
+                    </p>
+                  </div>
+                )}
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                 <div className="p-3 rounded-lg bg-white/5 border border-orange-400/30">
                   <p className="text-orange-300 font-semibold uppercase tracking-wide text-[10px]">Orange Cap</p>
                   <p className="font-bold text-sm mt-1 truncate">{stats.awards.orangeCap?.playerName ?? '—'}</p>
@@ -784,10 +1055,12 @@ export function TournamentHubPage({
                       : 'No data'}
                   </p>
                 </div>
+                </div>
               </div>
             )}
-          </div>
-        )}
+            </div>
+          );
+        })()}
 
         {/* Progression Action Strip for Creator */}
         {isCreator && tournament.status === 'registration' && (
@@ -1143,7 +1416,46 @@ export function TournamentHubPage({
       {tab === 'stats' && (
         <div className="space-y-6">
           {stats.awards && (
-            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="space-y-4">
+              {stats.awards.playerOfTheTournament && (
+                <div className="bg-gradient-to-r from-amber-500/20 via-[#142038] to-emerald-500/15 border border-amber-400/45 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-11 h-11 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                      <Award className="w-6 h-6 text-amber-300" />
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                        {tournament.status === 'completed' ? 'Player of the Tournament (MVP)' : 'MVP Race Leader'}
+                      </p>
+                      <p className="text-xl font-extrabold text-white mt-0.5">
+                        {stats.awards.playerOfTheTournament.playerName}{' '}
+                        <span className="text-sm font-mono font-normal text-amber-200">
+                          {stats.awards.playerOfTheTournament.franchiseCode}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums text-slate-200">
+                    <div>
+                      <p className="text-[10px] text-slate-400 uppercase">Runs</p>
+                      <p className="text-sm font-bold text-white">{stats.awards.playerOfTheTournament.runs}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-slate-400 uppercase">Wkts</p>
+                      <p className="text-sm font-bold text-white">{stats.awards.playerOfTheTournament.wickets}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-slate-400 uppercase">Matches</p>
+                      <p className="text-sm font-bold text-white">{stats.awards.playerOfTheTournament.matches}</p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-amber-300 uppercase">MVP Pts</p>
+                      <p className="text-sm font-extrabold text-amber-300">{stats.awards.playerOfTheTournament.mvpPoints}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-[#142038] border border-orange-500/35 rounded-xl p-4">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-orange-300">
                   {tournament.status === 'completed' ? 'Orange Cap Winner' : 'Orange Cap Leader'}
@@ -1195,6 +1507,7 @@ export function TournamentHubPage({
                     ? `${stats.awards.bestEconomy.franchiseCode} · Econ ${stats.awards.bestEconomy.economy}`
                     : 'Awaiting stats'}
                 </p>
+              </div>
               </div>
             </div>
           )}

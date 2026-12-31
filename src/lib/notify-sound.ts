@@ -5,7 +5,7 @@ const MUTE_KEY = 'powerplay_sound_muted';
 const AUCTION_VOICE_KEY = 'powerplay_auction_voice';
 const LOCAL_AUDIO_PREFIX = 'powerplay_custom_audio_';
 
-export type CustomAudioKind = 'victory_anthem' | 'defeat_sting';
+export type CustomAudioKind = 'victory_anthem' | 'defeat_sting' | 'champion_audio';
 
 export interface CustomAudioMetaItem {
   filename: string;
@@ -17,6 +17,7 @@ export interface CustomAudioMetaItem {
 let serverAudioMeta: Record<CustomAudioKind, { filename: string; mimeType: string; updatedAt: string } | null> = {
   victory_anthem: null,
   defeat_sting: null,
+  champion_audio: null,
 };
 let serverWinnerGlimpse: { filename: string; mimeType: string; updatedAt: string; url: string } | null = null;
 let metaLoaded = false;
@@ -37,6 +38,7 @@ export async function refreshCustomAudioMeta(): Promise<typeof serverAudioMeta> 
       serverAudioMeta = {
         victory_anthem: json.audio?.victory_anthem ?? null,
         defeat_sting: json.audio?.defeat_sting ?? null,
+        champion_audio: json.audio?.champion_audio ?? null,
       };
       const wg = json.audio?.winner_glimpse ?? null;
       serverWinnerGlimpse = wg
@@ -104,6 +106,8 @@ export function getActiveCustomAudioInfo(kind: CustomAudioKind): CustomAudioMeta
 export function stopCustomAudio(): void {
   if (activeCustomAudioEl) {
     try {
+      activeCustomAudioEl.onended = null;
+      activeCustomAudioEl.onerror = null;
       activeCustomAudioEl.pause();
       activeCustomAudioEl.currentTime = 0;
     } catch {
@@ -113,7 +117,30 @@ export function stopCustomAudio(): void {
   }
 }
 
-function tryPlayCustomAudio(kind: CustomAudioKind): boolean {
+export function stopAllAudio(): void {
+  stopCustomAudio();
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function unlockAudio(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const ctx = getCtx();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function tryPlayCustomAudio(kind: CustomAudioKind, onFail?: () => void): boolean {
   if (typeof window === 'undefined') return false;
   const local = getLocalCustomAudio(kind);
   const srv = serverAudioMeta[kind];
@@ -127,15 +154,35 @@ function tryPlayCustomAudio(kind: CustomAudioKind): boolean {
     stopCustomAudio();
     const audio = new Audio(src);
     audio.volume = 1;
-    activeCustomAudioEl = audio;
-    audio.play().catch(() => {
-      // Autoplay blocked or corrupt file; fall back silently
+    audio.preload = 'auto';
+    let failed = false;
+    const handleFailure = () => {
+      if (failed) return;
+      failed = true;
       if (activeCustomAudioEl === audio) activeCustomAudioEl = null;
-    });
+      onFail?.();
+    };
+    audio.onerror = handleFailure;
+    audio.onended = () => {
+      if (activeCustomAudioEl === audio) activeCustomAudioEl = null;
+    };
+    activeCustomAudioEl = audio;
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        handleFailure();
+      });
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+export function playChampionAudio(): void {
+  if (typeof window === 'undefined' || isSoundMuted()) return;
+  if (tryPlayCustomAudio('champion_audio', () => playBuiltinSound('victory_anthem'))) return;
+  playNotifySound('victory_anthem');
 }
 
 // Kick off metadata fetch early so match-end Victory/Losing custom audio plays instantaneously
@@ -202,13 +249,18 @@ export type SoundKind =
 
 export function playNotifySound(kind: SoundKind): void {
   if (typeof window === 'undefined' || isSoundMuted()) return;
-  // Prefer custom uploaded Victory or Losing audio when configured
+  // Prefer custom uploaded Victory or Losing audio when configured, falling back to built-in stadium sound on failure
   if (kind === 'victory_anthem' || kind === 'defeat_sting') {
-    if (tryPlayCustomAudio(kind)) {
-      navigator.vibrate?.(kind === 'victory_anthem' ? [120, 60, 120, 60, 200] : [200, 80, 120]);
+    navigator.vibrate?.(kind === 'victory_anthem' ? [120, 60, 120, 60, 200] : [200, 80, 120]);
+    if (tryPlayCustomAudio(kind, () => playBuiltinSound(kind))) {
       return;
     }
   }
+  playBuiltinSound(kind);
+}
+
+function playBuiltinSound(kind: SoundKind): void {
+  if (typeof window === 'undefined' || isSoundMuted()) return;
   try {
     const ctx = getCtx();
     if (!ctx) return;

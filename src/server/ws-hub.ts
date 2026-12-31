@@ -19,6 +19,22 @@ const clients = new Set<ClientMeta>();
 const roomPresence = new Map<string, Set<number>>(); // room -> set of userIds
 const roomLastSeen = new Map<string, number>(); // `${room}:${userId}` -> timestamp ms
 const voiceRooms = new Map<string, Map<number, VoicePeer>>(); // voiceRoom -> (userId -> VoicePeer)
+type UserJoinHook = (userId: number, room: string) => void;
+const userJoinHooks: UserJoinHook[] = [];
+
+export function registerUserJoinHook(fn: UserJoinHook): void {
+  userJoinHooks.push(fn);
+}
+
+function fireUserJoinHooks(userId: number, room: string): void {
+  for (const fn of userJoinHooks) {
+    try {
+      fn(userId, room);
+    } catch {
+      // Non-fatal hook error
+    }
+  }
+}
 
 function touchRoomSeen(room: string, userId: number): void {
   roomLastSeen.set(`${room}:${userId}`, Date.now());
@@ -111,6 +127,7 @@ export function initWebSocketServer(server: Server): WebSocketServer {
             broadcastRoom(msg.room, 'presence', {
               onlineUserIds: Array.from(roomPresence.get(msg.room)!),
             });
+            fireUserJoinHooks(msg.userId, msg.room);
           }
           ws.send(
             JSON.stringify({
@@ -142,6 +159,7 @@ export function initWebSocketServer(server: Server): WebSocketServer {
           peers.set(msg.userId, { ws, userId: msg.userId, displayName, muted });
           meta.voiceRooms.add(msg.room);
           touchRoomSeen(msg.room, msg.userId);
+          fireUserJoinHooks(msg.userId, msg.room);
 
           // Notify existing peers so they can establish WebRTC connections
           const joinFrame = JSON.stringify({
@@ -309,6 +327,15 @@ export function getGlobalOnlineUserIds(): number[] {
 
 export function getGlobalOnlineUserCount(): number {
   return getGlobalOnlineUserIds().length;
+}
+
+export function isUserGloballyOnline(userId: number): boolean {
+  for (const client of clients) {
+    if (client.ws.readyState === WebSocket.OPEN && client.userId === userId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isUserPresentInTournament(

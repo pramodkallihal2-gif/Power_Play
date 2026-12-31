@@ -14,7 +14,12 @@ import { aiShouldBid, computeAiMaxBid, type AuctionMarketContext } from './ai-ma
 import { isSpinBowler } from './cricket-engine.ts';
 import { isSpinStyle, nextBidIncrementLakhs } from '../lib/format.ts';
 import { getAuctionBlock, getAuctionBlockRank } from '../lib/auction-blocks.ts';
-import { broadcastRoom, broadcastUser } from './ws-hub.ts';
+import {
+  broadcastRoom,
+  broadcastUser,
+  isUserGloballyOnline,
+  isUserPresentInTournament,
+} from './ws-hub.ts';
 import {
   clearTournamentPhaseReminders,
   getReminderForTeam,
@@ -30,8 +35,40 @@ const fastForwardingAuctions = new Set<number>();
 const lastProxyCheckAt = new Map<number, number>(); // tournamentId -> ms
 const lastProxySignature = new Map<number, string>(); // tournamentId -> sorted csv state
 
-function markAuctionOwnerActive(tournamentId: number, teamId: number): void {
-  markOwnerResponded('auction', tournamentId, teamId);
+const rejoinNotifyCooldown = new Map<string, number>(); // `${tid}:${userId}` -> ms
+
+function markAuctionOwnerActive(tournamentId: number, teamId: number): boolean {
+  return markOwnerResponded('auction', tournamentId, teamId);
+}
+
+export function getAuctionOnlineStatus(
+  tournamentId: number,
+  teamRows: Array<{ id: number; isAi: boolean; aiTakeoverActive: boolean; ownerUserId: number | null }>,
+): {
+  totalHumanOwners: number;
+  onlineHumanCount: number;
+  requiredOnlineCount: number;
+  canRunAuction: boolean;
+} {
+  const humanOwnerIds = new Set<number>();
+  const onlineOwnerIds = new Set<number>();
+  for (const t of teamRows) {
+    if (t.isAi || t.aiTakeoverActive || t.ownerUserId === null) continue;
+    humanOwnerIds.add(t.ownerUserId);
+    const online =
+      isUserGloballyOnline(t.ownerUserId) ||
+      isUserPresentInTournament(tournamentId, t.ownerUserId, 20_000) ||
+      isOwnerRecentlyHttpActive('auction', tournamentId, t.id);
+    if (online) onlineOwnerIds.add(t.ownerUserId);
+  }
+  const totalHumanOwners = humanOwnerIds.size;
+  const requiredOnlineCount = Math.min(2, totalHumanOwners);
+  return {
+    totalHumanOwners,
+    onlineHumanCount: onlineOwnerIds.size,
+    requiredOnlineCount,
+    canRunAuction: onlineOwnerIds.size >= requiredOnlineCount,
+  };
 }
 
 /**
@@ -143,7 +180,8 @@ export async function initializeMegaAuction(tournamentId: number) {
     .insert(auctionStates)
     .values({
       tournamentId,
-      status: firstPlayerId ? 'active' : 'completed',
+      // Wait for explicit creator permission before opening the Mega Auction & ticking lots!
+      status: firstPlayerId ? 'awaiting_creator' : 'completed',
       round: 1,
       nominationOrder,
       currentIndex: 0,
@@ -151,7 +189,7 @@ export async function initializeMegaAuction(tournamentId: number) {
       currentBidLakhs: firstPlayer?.basePriceLakhs ?? 0,
       currentBidderTeamId: null,
       passedTeamIds: [],
-      timerEndsAt: firstPlayerId ? new Date(Date.now() + 30 * 1000) : null,
+      timerEndsAt: null,
       soldCount: 0,
       unsoldPlayerIds: [],
       version: 1,
@@ -164,31 +202,242 @@ export async function initializeMegaAuction(tournamentId: number) {
     .where(eq(tournaments.id, tournamentId))
     .returning();
 
-  // Trigger initial AI interest check so the auction feels alive right away
-  await runAiBidsForCurrentLot(tournamentId);
-  broadcastRoom(`tournament:${tournamentId}`, 'auction_update', { tournamentId });
+  broadcastRoom(`tournament:${tournamentId}`, 'auction_update', {
+    tournamentId,
+    event: 'awaiting_creator',
+  });
 
-  // Push real-time OS/in-app notification bar alert to every human franchise owner!
+  // Notify creator to grant permission to start the Mega Auction, and inform other owners.
   const humanOwners = await db
     .select({ ownerUserId: tournamentTeams.ownerUserId })
     .from(tournamentTeams)
     .where(eq(tournamentTeams.tournamentId, tournamentId));
   const notified = new Set<number>();
+  if (tRow?.creatorId) {
+    notified.add(tRow.creatorId);
+    broadcastUser(tRow.creatorId, 'auction_notification', {
+      tournamentId,
+      tournamentName: tRow.name,
+      title: `Permission Needed · Start Mega Auction`,
+      body: `All retentions are locked in ${tRow.name}. Open the Auction Hall and approve to start the Mega Auction.`,
+      path: `/tournaments/${tournamentId}?tab=auction`,
+    });
+  }
   for (const row of humanOwners) {
     if (row.ownerUserId && !notified.has(row.ownerUserId)) {
       notified.add(row.ownerUserId);
       broadcastUser(row.ownerUserId, 'auction_notification', {
         tournamentId,
         tournamentName: tRow?.name ?? 'League',
-        title: `Mega Auction LIVE · ${tRow?.name ?? 'POWERPLAY'}`,
-        body: firstPlayer
-          ? `Block 1 (${getAuctionBlock(firstPlayer)}) started! ${firstPlayer.name} is on the block.`
-          : 'Mega Auction has begun — join the hall now!',
+        title: `Mega Auction Ready · ${tRow?.name ?? 'POWERPLAY'}`,
+        body: `All retentions are locked! Waiting for the creator to approve and start the Mega Auction.`,
         path: `/tournaments/${tournamentId}?tab=auction`,
       });
     }
   }
   return created;
+}
+
+/**
+ * Creator approves starting (or resuming) the Mega Auction.
+ * Enforces that at least 2 human owners are online (or 1 if solo tournament vs AI).
+ */
+export async function approveAndStartMegaAuction(tournamentId: number) {
+  const [state] = await db
+    .select()
+    .from(auctionStates)
+    .where(eq(auctionStates.tournamentId, tournamentId))
+    .limit(1);
+  if (!state) throw new Error('Auction has not been initialized yet.');
+  if (state.status === 'completed') throw new Error('Auction is already completed.');
+  if (state.status === 'active') return state;
+
+  const teamRows = await db
+    .select({
+      id: tournamentTeams.id,
+      isAi: tournamentTeams.isAi,
+      aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+      ownerUserId: tournamentTeams.ownerUserId,
+    })
+    .from(tournamentTeams)
+    .where(eq(tournamentTeams.tournamentId, tournamentId));
+
+  const onlineStatus = getAuctionOnlineStatus(tournamentId, teamRows);
+  if (!onlineStatus.canRunAuction) {
+    throw new Error(
+      `At least ${onlineStatus.requiredOnlineCount} human owners must be online to start the Mega Auction (${onlineStatus.onlineHumanCount}/${onlineStatus.requiredOnlineCount} online).`,
+    );
+  }
+
+  const [updated] = await db
+    .update(auctionStates)
+    .set({
+      status: state.currentPlayerId ? 'active' : 'completed',
+      timerEndsAt: state.currentPlayerId ? new Date(Date.now() + 30 * 1000) : null,
+      version: state.version + 1,
+      updatedAt: new Date(),
+    })
+    .where(eq(auctionStates.id, state.id))
+    .returning();
+
+  if (updated.status === 'active') {
+    await runAiBidsForCurrentLot(tournamentId);
+  }
+
+  const [tRow] = await db.select().from(tournaments).where(eq(tournaments.id, tournamentId)).limit(1);
+  const [firstPlayer] = updated.currentPlayerId
+    ? await db.select().from(players).where(eq(players.id, updated.currentPlayerId)).limit(1)
+    : [null];
+
+  broadcastRoom(`tournament:${tournamentId}`, 'auction_update', {
+    tournamentId,
+    event: 'auction_started',
+  });
+
+  const notified = new Set<number>();
+  for (const row of teamRows) {
+    if (row.ownerUserId && !notified.has(row.ownerUserId)) {
+      notified.add(row.ownerUserId);
+      broadcastUser(row.ownerUserId, 'auction_notification', {
+        tournamentId,
+        tournamentName: tRow?.name ?? 'League',
+        title: `Mega Auction Started! · ${tRow?.name ?? 'POWERPLAY'}`,
+        body: firstPlayer
+          ? `Creator started the Mega Auction! ${firstPlayer.name} is on the block.`
+          : 'Mega Auction is now live — join the hall now!',
+        path: `/tournaments/${tournamentId}?tab=auction`,
+      });
+    }
+  }
+  return updated;
+}
+
+/**
+ * Triggered whenever a user reconnects to the website or joins a tournament/voice room.
+ * - Immediately ends any temporary AI proxy takeover for their team (manual control resumes!).
+ * - Auto-resumes an auction paused in 'waiting_owners' once >=2 human owners are back online.
+ * - Sends an in-web notification informing them the Mega Auction has started & manual control is back.
+ */
+export async function handleUserRejoinedAuction(userId: number, room: string): Promise<void> {
+  const isUserRoom = room === `user:${userId}`;
+  const tourMatch = room.match(/^(?:tournament|voice:tournament|voice:auction):(\d+)$/);
+  const targetTid = tourMatch ? Number(tourMatch[1]) : null;
+  if (!isUserRoom && !targetTid) return;
+
+  const ownedRows = await db
+    .select({
+      teamId: tournamentTeams.id,
+      tournamentId: tournamentTeams.tournamentId,
+      isAi: tournamentTeams.isAi,
+      aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+      franchiseCode: franchises.code,
+      tournamentName: tournaments.name,
+      tournamentStatus: tournaments.status,
+    })
+    .from(tournamentTeams)
+    .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+    .innerJoin(tournaments, eq(tournamentTeams.tournamentId, tournaments.id))
+    .where(
+      targetTid
+        ? and(eq(tournamentTeams.ownerUserId, userId), eq(tournamentTeams.tournamentId, targetTid))
+        : eq(tournamentTeams.ownerUserId, userId),
+    );
+
+  for (const row of ownedRows) {
+    if (row.isAi || row.aiTakeoverActive) continue;
+
+    if (row.tournamentStatus === 'retention') {
+      const hadRetReminder = markOwnerResponded('retention', row.tournamentId, row.teamId);
+      if (hadRetReminder) {
+        broadcastRoom(`tournament:${row.tournamentId}`, 'tournament_update', {
+          tournamentId: row.tournamentId,
+          event: 'owner_responded',
+        });
+      }
+      continue;
+    }
+
+    if (row.tournamentStatus !== 'auction') continue;
+
+    const hadAiOrWarning = markAuctionOwnerActive(row.tournamentId, row.teamId);
+    const [state] = await db
+      .select()
+      .from(auctionStates)
+      .where(eq(auctionStates.tournamentId, row.tournamentId))
+      .limit(1);
+    if (!state || state.status === 'completed') continue;
+
+    let effectiveStatus = state.status;
+    let resumed = false;
+
+    if (state.status === 'waiting_owners') {
+      const allTeams = await db
+        .select({
+          id: tournamentTeams.id,
+          isAi: tournamentTeams.isAi,
+          aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+          ownerUserId: tournamentTeams.ownerUserId,
+        })
+        .from(tournamentTeams)
+        .where(eq(tournamentTeams.tournamentId, row.tournamentId));
+      const onlineStatus = getAuctionOnlineStatus(row.tournamentId, allTeams);
+      if (onlineStatus.canRunAuction && state.currentPlayerId) {
+        await db
+          .update(auctionStates)
+          .set({
+            status: 'active',
+            timerEndsAt: new Date(Date.now() + 25 * 1000),
+            version: state.version + 1,
+            updatedAt: new Date(),
+          })
+          .where(eq(auctionStates.id, state.id));
+        effectiveStatus = 'active';
+        resumed = true;
+      }
+    }
+
+    if (hadAiOrWarning || resumed) {
+      broadcastRoom(`tournament:${row.tournamentId}`, 'auction_update', {
+        tournamentId: row.tournamentId,
+        event: resumed ? 'auction_resumed' : 'proxy_sync',
+      });
+    }
+
+    // Rate-limit rejoin alert (instant when AI was active, otherwise once per 45s per tournament)
+    const coolKey = `${row.tournamentId}:${userId}`;
+    const lastSent = rejoinNotifyCooldown.get(coolKey) ?? 0;
+    const now = Date.now();
+    if (hadAiOrWarning || now - lastSent > 45_000) {
+      rejoinNotifyCooldown.set(coolKey, now);
+      if (effectiveStatus === 'active') {
+        broadcastUser(userId, 'auction_notification', {
+          tournamentId: row.tournamentId,
+          tournamentName: row.tournamentName,
+          title: `Mega Auction Live · ${row.franchiseCode}`,
+          body: hadAiOrWarning
+            ? `Welcome back! AI control ended — manual control of ${row.franchiseCode} is restored in ${row.tournamentName}.`
+            : `Mega Auction has started in ${row.tournamentName}! Join now to bid for ${row.franchiseCode}.`,
+          path: `/tournaments/${row.tournamentId}?tab=auction`,
+        });
+      } else if (effectiveStatus === 'waiting_owners') {
+        broadcastUser(userId, 'auction_notification', {
+          tournamentId: row.tournamentId,
+          tournamentName: row.tournamentName,
+          title: `Auction Paused · ${row.franchiseCode}`,
+          body: `You're back in manual control of ${row.franchiseCode}. Auction resumes once at least 2 owners are online.`,
+          path: `/tournaments/${row.tournamentId}?tab=auction`,
+        });
+      } else if (effectiveStatus === 'awaiting_creator') {
+        broadcastUser(userId, 'auction_notification', {
+          tournamentId: row.tournamentId,
+          tournamentName: row.tournamentName,
+          title: `Auction Awaiting Creator · ${row.tournamentName}`,
+          body: `All retentions are locked. Waiting for the creator to approve and start the Mega Auction.`,
+          path: `/tournaments/${row.tournamentId}?tab=auction`,
+        });
+      }
+    }
+  }
 }
 
 export async function getAuctionSnapshot(tournamentId: number) {
@@ -225,7 +474,16 @@ export async function getAuctionSnapshot(tournamentId: number) {
   const autoAiProxyTeamIds = Array.from(
     getUnavailableHumanAuctionTeamIds(tournamentId, participatingTeams),
   );
+  const onlineStatus = getAuctionOnlineStatus(tournamentId, participatingTeams);
   const takeoverReminders = listRemindersForTournament('auction', tournamentId);
+  const awaitingCreator = state.status === 'awaiting_creator';
+  const waitingForOnlineOwners =
+    state.status === 'waiting_owners' || (state.status === 'active' && !onlineStatus.canRunAuction);
+  const pausedReason = awaitingCreator
+    ? 'Waiting for the tournament creator to approve and start the Mega Auction.'
+    : waitingForOnlineOwners
+      ? `Auction paused — at least ${onlineStatus.requiredOnlineCount} human owners must be online (${onlineStatus.onlineHumanCount}/${onlineStatus.requiredOnlineCount} online).`
+      : null;
   const poolScope: 'human_only_released' | 'full_pool' =
     tournamentRow && tournamentRow.aiFillEmptyTeams === false ? 'human_only_released' : 'full_pool';
 
@@ -420,6 +678,11 @@ export async function getAuctionSnapshot(tournamentId: number) {
     participatingFranchiseCodes,
     autoAiProxyTeamIds,
     takeoverReminders,
+    onlineHumanCount: onlineStatus.onlineHumanCount,
+    requiredOnlineCount: onlineStatus.requiredOnlineCount,
+    waitingForOnlineOwners,
+    awaitingCreator,
+    pausedReason,
     recentBids,
     currentLotContenders,
     currentLotBids: currentLotBids.filter((b) => b.eventType === 'bid').slice(0, 12),
@@ -499,7 +762,16 @@ export async function placeAuctionBid(
       .from(auctionStates)
       .where(eq(auctionStates.tournamentId, tournamentId))
       .for('update');
-    if (!state || state.status !== 'active' || !state.currentPlayerId) {
+    if (!state || !state.currentPlayerId) {
+      throw new Error('No active auction lot right now.');
+    }
+    if (state.status === 'awaiting_creator') {
+      throw new Error('Waiting for the tournament creator to approve and start the Mega Auction.');
+    }
+    if (state.status === 'waiting_owners') {
+      throw new Error('Auction is paused until at least 2 human owners are online.');
+    }
+    if (state.status !== 'active') {
       throw new Error('No active auction lot right now.');
     }
     if (state.timerEndsAt && state.timerEndsAt.getTime() < Date.now() - 2500) {
@@ -1255,19 +1527,74 @@ export async function resolveCurrentAuctionLot(tournamentId: number, opts: Resol
 
 export async function sweepExpiredAuctionLots(): Promise<number> {
   const now = Date.now();
-  const activeAuctions = await db
+  const liveAuctions = await db
     .select({
+      id: auctionStates.id,
       tournamentId: auctionStates.tournamentId,
+      status: auctionStates.status,
       timerEndsAt: auctionStates.timerEndsAt,
       updatedAt: auctionStates.updatedAt,
       currentPlayerId: auctionStates.currentPlayerId,
+      version: auctionStates.version,
     })
     .from(auctionStates)
-    .where(eq(auctionStates.status, 'active'));
+    .where(sql`${auctionStates.status} IN ('active', 'waiting_owners')`);
 
   let hammered = 0;
-  for (const row of activeAuctions) {
+  for (const row of liveAuctions) {
     if (fastForwardingAuctions.has(row.tournamentId)) continue;
+
+    // Enforce >=2 online human owners even when AI temporarily took over inactive teams
+    const teamRows = await db
+      .select({
+        id: tournamentTeams.id,
+        isAi: tournamentTeams.isAi,
+        aiTakeoverActive: tournamentTeams.aiTakeoverActive,
+        ownerUserId: tournamentTeams.ownerUserId,
+        franchiseCode: franchises.code,
+      })
+      .from(tournamentTeams)
+      .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
+      .where(eq(tournamentTeams.tournamentId, row.tournamentId));
+
+    const onlineStatus = getAuctionOnlineStatus(row.tournamentId, teamRows);
+
+    if (!onlineStatus.canRunAuction) {
+      if (row.status === 'active') {
+        await db
+          .update(auctionStates)
+          .set({
+            status: 'waiting_owners',
+            timerEndsAt: null,
+            version: row.version + 1,
+            updatedAt: new Date(),
+          })
+          .where(eq(auctionStates.id, row.id));
+        broadcastRoom(`tournament:${row.tournamentId}`, 'auction_update', {
+          tournamentId: row.tournamentId,
+          event: 'waiting_owners',
+        });
+      }
+      continue;
+    }
+
+    // Resume automatically once >=2 human owners are back online!
+    if (row.status === 'waiting_owners') {
+      await db
+        .update(auctionStates)
+        .set({
+          status: row.currentPlayerId ? 'active' : 'completed',
+          timerEndsAt: row.currentPlayerId ? new Date(Date.now() + 25 * 1000) : null,
+          version: row.version + 1,
+          updatedAt: new Date(),
+        })
+        .where(eq(auctionStates.id, row.id));
+      broadcastRoom(`tournament:${row.tournamentId}`, 'auction_update', {
+        tournamentId: row.tournamentId,
+        event: 'auction_resumed',
+      });
+      continue;
+    }
 
     // Settle expired lots first
     if (row.timerEndsAt && row.timerEndsAt.getTime() <= now) {
@@ -1283,7 +1610,7 @@ export async function sweepExpiredAuctionLots(): Promise<number> {
       continue;
     }
 
-    // Check auction-only 20s WhatsApp reminder -> auto-AI takeover for unavailable human owners
+    // Check auction-only 20s in-web reminder -> auto-AI takeover for unavailable human owners
     if (!row.currentPlayerId) continue;
     const prevCheck = lastProxyCheckAt.get(row.tournamentId) ?? 0;
     if (now - prevCheck < 2500) continue;
@@ -1295,17 +1622,6 @@ export async function sweepExpiredAuctionLots(): Promise<number> {
         .from(tournaments)
         .where(eq(tournaments.id, row.tournamentId))
         .limit(1);
-      const teamRows = await db
-        .select({
-          id: tournamentTeams.id,
-          isAi: tournamentTeams.isAi,
-          aiTakeoverActive: tournamentTeams.aiTakeoverActive,
-          ownerUserId: tournamentTeams.ownerUserId,
-          franchiseCode: franchises.code,
-        })
-        .from(tournamentTeams)
-        .innerJoin(franchises, eq(tournamentTeams.franchiseId, franchises.id))
-        .where(eq(tournamentTeams.tournamentId, row.tournamentId));
 
       const { aiTakeoverTeamIds: unavailableSet, changed, activeReminders } =
         await syncPhaseTakeoverState({
@@ -1329,7 +1645,7 @@ export async function sweepExpiredAuctionLots(): Promise<number> {
       }
       lastProxySignature.set(row.tournamentId, sig);
 
-      // Only let away-human AI proxy step in AFTER the 20s WhatsApp reminder expires AND >= 4s on current lot
+      // Only let away-human AI proxy step in AFTER the 20s in-web reminder expires AND >= 4s on current lot
       const msSinceUpdate = row.updatedAt ? now - row.updatedAt.getTime() : 9999;
       if (unavailableSet.size > 0 && msSinceUpdate >= 4000) {
         const placed = await runAiBidsForCurrentLot(row.tournamentId, 1, {

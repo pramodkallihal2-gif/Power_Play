@@ -5,6 +5,7 @@ import {
   clearLocalCustomAudio,
   getActiveCustomAudioInfo,
   getWinnerGlimpseInfo,
+  playChampionAudio,
   playNotifySound,
   refreshCustomAudioMeta,
   setLocalCustomAudio,
@@ -23,8 +24,10 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
   const [audioInfo, setAudioInfo] = useState<Record<CustomAudioKind, CustomAudioMetaItem | null>>({
     victory_anthem: null,
     defeat_sting: null,
+    champion_audio: null,
   });
   const [glimpseInfo, setGlimpseInfo] = useState<ReturnType<typeof getWinnerGlimpseInfo>>(null);
+  const [glimpseVideoErr, setGlimpseVideoErr] = useState(false);
   const [audioMsg, setAudioMsg] = useState<string | null>(null);
   const [audioErr, setAudioErr] = useState<string | null>(null);
   const [audioBusy, setAudioBusy] = useState<CustomAudioKind | 'winner_glimpse' | null>(null);
@@ -34,8 +37,10 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
     setAudioInfo({
       victory_anthem: getActiveCustomAudioInfo('victory_anthem'),
       defeat_sting: getActiveCustomAudioInfo('defeat_sting'),
+      champion_audio: getActiveCustomAudioInfo('champion_audio'),
     });
     setGlimpseInfo(getWinnerGlimpseInfo());
+    setGlimpseVideoErr(false);
   };
 
   useEffect(() => {
@@ -47,8 +52,9 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > 6 * 1024 * 1024) {
-      setAudioErr('Audio file must be under 6 MB.');
+    const maxMb = kind === 'champion_audio' ? 10 : 6;
+    if (file.size > maxMb * 1024 * 1024) {
+      setAudioErr(`Audio file must be under ${maxMb} MB.`);
       setAudioMsg(null);
       return;
     }
@@ -63,7 +69,12 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
         reader.readAsDataURL(file);
       });
       const mimeType = file.type || 'audio/mpeg';
-      const slotLabel = kind === 'victory_anthem' ? 'Victory' : 'Losing';
+      const slotLabel =
+        kind === 'victory_anthem'
+          ? 'Victory'
+          : kind === 'champion_audio'
+            ? 'Tournament Champion'
+            : 'Losing';
       if (isAdmin) {
         await apiJson(`/api/audio/${kind}`, {
           method: 'POST',
@@ -94,8 +105,8 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) {
-      setAudioErr('Winner glimpse file must be under 8 MB.');
+    if (file.size > 25 * 1024 * 1024) {
+      setAudioErr('Winner glimpse file must be under 25 MB.');
       setAudioMsg(null);
       return;
     }
@@ -109,7 +120,26 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
         reader.onerror = () => reject(new Error('Could not read file.'));
         reader.readAsDataURL(file);
       });
-      const mimeType = file.type || 'image/png';
+      const ext = file.name.toLowerCase().split('.').pop() ?? '';
+      const extMimeMap: Record<string, string> = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        webp: 'image/webp',
+        gif: 'image/gif',
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mov: 'video/quicktime',
+        m4v: 'video/x-m4v',
+        '3gp': 'video/3gpp',
+        '3g2': 'video/3gpp2',
+        mpeg: 'video/mpeg',
+        mpg: 'video/mpeg',
+        mkv: 'video/x-matroska',
+        avi: 'video/x-msvideo',
+        ogv: 'video/ogg',
+      };
+      const mimeType = file.type || extMimeMap[ext] || 'video/mp4';
       await apiJson('/api/audio/winner_glimpse', {
         method: 'POST',
         body: JSON.stringify({
@@ -142,7 +172,9 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
       setAudioMsg(
         kind === 'winner_glimpse'
           ? 'Removed custom Winner Glimpse. Default champion trophy graphic will be shown.'
-          : `Reset ${kind === 'victory_anthem' ? 'Victory' : 'Losing'} sound to built-in stadium audio.`,
+          : kind === 'champion_audio'
+            ? 'Removed Tournament Champion Audio. Falls back to Global Victory Match Sound.'
+            : `Reset ${kind === 'victory_anthem' ? 'Victory' : 'Losing'} sound to built-in stadium audio.`,
       );
       await syncAudioState();
     } catch (err) {
@@ -152,7 +184,7 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
     }
   };
 
-  const soundSlots: Array<{ kind: CustomAudioKind; label: string; desc: string; accent: string }> = [
+  const soundSlots: Array<{ kind: 'victory_anthem' | 'defeat_sting'; label: string; desc: string; accent: string }> = [
     {
       kind: 'victory_anthem',
       label: 'Victory Match Sound',
@@ -187,7 +219,7 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               {isAdmin
-                ? 'Upload global Victory/Losing audio (max 6 MB) and a Tournament Winner Glimpse image, GIF, or short video (max 8 MB) shown when a tournament finishes.'
+                ? 'Upload global Victory/Losing audio (max 6 MB) and a Tournament Winner Glimpse image, GIF, or short video (MP4, MOV, WebM, M4V, 3GP · max 25 MB) shown when a tournament finishes.'
                 : 'Upload your own MP3, WAV, OGG, or M4A clips on this device, or use the official sounds configured by the Admin.'}
             </p>
           </div>
@@ -280,7 +312,7 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
                   <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                 </p>
                 <p className="text-[11px] text-slate-300 mt-0.5">
-                  Upload a celebration image, GIF, or short video clip (PNG, JPG, WebP, GIF, MP4, WebM · max 8 MB). Shown to the winning team as soon as a tournament finishes!
+                  Upload a celebration image, GIF, or short video clip (PNG, JPG, WebP, GIF, MP4, MOV, WebM, M4V, 3GP, MKV, AVI · max 25 MB). Shown to the winning team as soon as a tournament finishes!
                 </p>
                 <p className="text-[11px] font-mono text-amber-200 mt-1.5 truncate">
                   {glimpseInfo ? `Active: ${glimpseInfo.filename}` : 'Active: Default champion trophy showcase'}
@@ -292,14 +324,22 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
           {glimpseInfo && (
             <div className="rounded-xl overflow-hidden border border-amber-400/35 bg-black/50 max-w-md">
               {glimpseIsVideo ? (
-                <video
-                  src={glimpseInfo.url}
-                  controls
-                  muted
-                  loop
-                  playsInline
-                  className="w-full max-h-56 object-contain bg-black"
-                />
+                glimpseVideoErr ? (
+                  <div className="p-4 text-xs text-amber-200 bg-amber-500/10">
+                    Uploaded video saved ({glimpseInfo.filename}), but this browser couldn&apos;t preview its codec. Try MP4 (H.264) or upload a Champion Audio fallback below.
+                  </div>
+                ) : (
+                  <video
+                    src={glimpseInfo.url}
+                    controls
+                    muted
+                    loop
+                    playsInline
+                    preload="metadata"
+                    onError={() => setGlimpseVideoErr(true)}
+                    className="w-full max-h-56 object-contain bg-black"
+                  />
+                )
               ) : (
                 <img
                   src={glimpseInfo.url}
@@ -318,11 +358,11 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
                   ? 'Uploading...'
                   : glimpseInfo
                     ? 'Replace Winner Glimpse'
-                    : 'Upload Winner Glimpse'}
+                    : 'Upload Image / Short Video'}
               </span>
               <input
                 type="file"
-                accept="image/*,video/mp4,video/webm"
+                accept="image/*,video/*,.mp4,.webm,.mov,.m4v,.3gp,.3g2,.mkv,.avi,.ogv"
                 disabled={audioBusy !== null}
                 onChange={(e) => void handleGlimpseUpload(e)}
                 className="hidden"
@@ -339,6 +379,68 @@ export function CustomAudioManager({ isAdmin, variant = 'settings' }: CustomAudi
                 Remove
               </button>
             )}
+          </div>
+
+          {/* Dedicated Champion Audio Fallback / Companion */}
+          <div className="pt-3 mt-3 border-t border-amber-400/25 space-y-2.5">
+            <div>
+              <p className="text-xs font-bold text-amber-200">
+                Tournament Champion Audio (Used if no video glimpse or video cannot play)
+              </p>
+              <p className="text-[11px] text-slate-300 mt-0.5">
+                Upload an MP3, WAV, OGG, M4A, or AAC anthem (max 10 MB) that plays when the tournament ends and champions are crowned.
+              </p>
+              <p className="text-[11px] font-mono text-cyan-200 mt-1 truncate">
+                {audioInfo.champion_audio
+                  ? `Active: ${audioInfo.champion_audio.filename} (Global)`
+                  : 'Active: Falls back to Global Victory Match Sound'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                <span>
+                  {audioBusy === 'champion_audio'
+                    ? 'Uploading...'
+                    : audioInfo.champion_audio
+                      ? 'Replace Champion Audio'
+                      : 'Upload Champion Audio'}
+                </span>
+                <input
+                  type="file"
+                  accept="audio/*"
+                  disabled={audioBusy !== null}
+                  onChange={(e) => void handleAudioUpload('champion_audio', e)}
+                  className="hidden"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => playChampionAudio()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-100 text-xs font-semibold"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Preview
+              </button>
+              <button
+                type="button"
+                onClick={() => stopCustomAudio()}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-medium"
+              >
+                Stop
+              </button>
+              {audioInfo.champion_audio && (
+                <button
+                  type="button"
+                  disabled={audioBusy !== null}
+                  onClick={() => void handleAudioReset('champion_audio')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs font-medium"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Remove
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

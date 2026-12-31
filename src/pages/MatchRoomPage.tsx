@@ -3,7 +3,13 @@ import { ArrowDown, ArrowLeft, ArrowUp, Award, Crosshair, History, Lock, Message
 import { useAuth } from '../context/AuthContext.tsx';
 import { apiJson } from '../lib/firebase.ts';
 import { formatOvers, formatRole, formatStage } from '../lib/format.ts';
-import { playNotifySound } from '../lib/notify-sound.ts';
+import {
+  getWinnerGlimpseInfo,
+  playNotifySound,
+  refreshCustomAudioMeta,
+  stopAllAudio,
+  unlockAudio,
+} from '../lib/notify-sound.ts';
 import {
   isCommentaryVoiceEnabled,
   setCommentaryVoiceEnabled,
@@ -133,6 +139,14 @@ export function MatchRoomPage({
   const [skippingMode, setSkippingMode] = useState<'over' | 'innings' | null>(null);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => isCommentaryVoiceEnabled());
   const lastSpokenSeqRef = useRef<number | null>(null);
+  const soundTimerRef = useRef<number | null>(null);
+  const playedCompletionSoundForRef = useRef<number | null>(null);
+  const finalGlimpseAutoShownForRef = useRef<number | null>(null);
+  const finalVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [winnerGlimpse, setWinnerGlimpse] = useState<ReturnType<typeof getWinnerGlimpseInfo>>(null);
+  const [showFinalGlimpse, setShowFinalGlimpse] = useState(false);
+  const [finalVideoFailed, setFinalVideoFailed] = useState(false);
+  const [finalVideoMuted, setFinalVideoMuted] = useState(false);
 
   // Chat sessions (Private Match Chat + League Chat)
   const [chatTab, setChatTab] = useState<'private' | 'league'>('private');
@@ -182,6 +196,30 @@ export function MatchRoomPage({
     setLeagueMsgs([]);
     setChatError(null);
     lastSpokenSeqRef.current = null;
+    playedCompletionSoundForRef.current = null;
+    finalGlimpseAutoShownForRef.current = null;
+    setShowFinalGlimpse(false);
+    setFinalVideoFailed(false);
+    setFinalVideoMuted(false);
+    if (soundTimerRef.current !== null) {
+      window.clearTimeout(soundTimerRef.current);
+      soundTimerRef.current = null;
+    }
+  }, [matchId]);
+
+  useEffect(() => {
+    void refreshCustomAudioMeta().then(() => {
+      setWinnerGlimpse(getWinnerGlimpseInfo());
+    });
+    const handleUnlock = () => unlockAudio();
+    window.addEventListener('pointerdown', handleUnlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock);
+      if (soundTimerRef.current !== null) {
+        window.clearTimeout(soundTimerRef.current);
+        soundTimerRef.current = null;
+      }
+    };
   }, [matchId]);
 
   useEffect(() => {
@@ -201,8 +239,38 @@ export function MatchRoomPage({
   const prevStatusRef = useRef<string | null>(null);
   useEffect(() => {
     const curStatus = data?.match.status ?? null;
-    let soundTimer: number | null = null;
-    if (prevStatusRef.current && prevStatusRef.current !== 'completed' && curStatus === 'completed' && data) {
+    const isFinalMatch = data?.match.stage === 'final';
+    if (data && curStatus === 'completed' && isFinalMatch) {
+      // Final match: strictly NO victory/defeat sound — auto-play Winner Glimpse instead
+      if (soundTimerRef.current !== null) {
+        window.clearTimeout(soundTimerRef.current);
+        soundTimerRef.current = null;
+      }
+      stopAllAudio();
+      const seenKey = `powerplay_final_glimpse_seen_${data.match.tournamentId}_${data.match.id}`;
+      let alreadyExited = false;
+      try {
+        alreadyExited = window.sessionStorage.getItem(seenKey) === '1';
+      } catch {
+        // ignore
+      }
+      const justFinished = prevStatusRef.current !== null && prevStatusRef.current !== 'completed';
+      if ((justFinished || !alreadyExited) && finalGlimpseAutoShownForRef.current !== data.match.id) {
+        finalGlimpseAutoShownForRef.current = data.match.id;
+        void refreshCustomAudioMeta().then(() => {
+          setWinnerGlimpse(getWinnerGlimpseInfo());
+          setFinalVideoFailed(false);
+          setShowFinalGlimpse(true);
+        });
+      }
+    } else if (
+      prevStatusRef.current &&
+      prevStatusRef.current !== 'completed' &&
+      curStatus === 'completed' &&
+      data &&
+      playedCompletionSoundForRef.current !== data.match.id
+    ) {
+      playedCompletionSoundForRef.current = data.match.id;
       const myTeamIdLocal = data.myTeamId;
       const winId = data.match.winnerTeamId;
       const soundKind =
@@ -211,16 +279,36 @@ export function MatchRoomPage({
             ? 'victory_anthem'
             : 'defeat_sting'
           : 'victory_anthem';
-      const delayMs = voiceEnabled ? 1100 : 0;
-      soundTimer = window.setTimeout(() => {
+      // Ensure latest admin custom audio metadata is loaded; do not let match_update polls cancel this timer
+      if (soundTimerRef.current !== null) {
+        window.clearTimeout(soundTimerRef.current);
+      }
+      const delayMs = voiceEnabled ? 900 : 100;
+      soundTimerRef.current = window.setTimeout(() => {
+        soundTimerRef.current = null;
         playNotifySound(soundKind);
       }, delayMs);
     }
     prevStatusRef.current = curStatus;
-    return () => {
-      if (soundTimer !== null) window.clearTimeout(soundTimer);
-    };
   }, [data, voiceEnabled]);
+
+  // Attempt unmuted autoplay of Final Winner Glimpse video, falling back to muted autoplay so it always starts
+  useEffect(() => {
+    if (!showFinalGlimpse || !winnerGlimpse?.mimeType.startsWith('video/')) return;
+    const vid = finalVideoRef.current;
+    if (!vid) return;
+    stopAllAudio();
+    vid.muted = false;
+    setFinalVideoMuted(false);
+    const p = vid.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        vid.muted = true;
+        setFinalVideoMuted(true);
+        vid.play().catch(() => {});
+      });
+    }
+  }, [showFinalGlimpse, winnerGlimpse?.url, winnerGlimpse?.mimeType]);
 
   // Speak ONLY the latest live ball result loudly in a female voice (same for AI and Human-Only matches)
   useEffect(() => {
@@ -235,8 +323,9 @@ export function MatchRoomPage({
     if (latest.sequenceNumber > lastSpokenSeqRef.current) {
       const delta = latest.sequenceNumber - lastSpokenSeqRef.current;
       lastSpokenSeqRef.current = latest.sequenceNumber;
+      const isFinalCompleted = data.match.stage === 'final' && data.match.status === 'completed';
       const shouldSpeakLiveBall =
-        data.match.status === 'in_progress' || (data.match.status === 'completed' && delta <= 2);
+        !isFinalCompleted && (data.match.status === 'in_progress' || (data.match.status === 'completed' && delta <= 2));
       if (voiceEnabled && shouldSpeakLiveBall) {
         speakBallDelivery(latest);
       }
@@ -749,21 +838,52 @@ export function MatchRoomPage({
                     {match.status === 'completed' ? match.resultSummary : formatStage(match.status === 'toss' ? 'Toss' : 'Pre-Match Lobby')}
                   </p>
                   {match.status === 'completed' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const won = myTeamId && match.winnerTeamId === myTeamId;
-                        playNotifySound(won || !myTeamId ? 'victory_anthem' : 'defeat_sting');
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-[11px] font-bold text-cyan-200 transition-colors"
-                    >
-                      <Volume2 className="w-3.5 h-3.5" />
-                      {myTeamId && match.winnerTeamId === myTeamId
-                        ? 'Play Victory Anthem'
-                        : myTeamId && match.winnerTeamId && match.winnerTeamId !== myTeamId
-                          ? 'Play Match Result Sound'
-                          : 'Play Finale Fanfare'}
-                    </button>
+                    match.stage === 'final' ? (
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopAllAudio();
+                            setFinalVideoFailed(false);
+                            setShowFinalGlimpse(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-500 hover:bg-amber-400 text-[11px] font-bold text-slate-950 transition-colors"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Watch Winner Glimpse
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`/tournaments/${match.tournamentId}?tab=stats`)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-[11px] font-semibold text-cyan-200 transition-colors"
+                        >
+                          Stats &amp; Player of Tournament
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`/tournaments/${match.tournamentId}?tab=standings`)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/10 border border-white/20 hover:bg-white/20 text-[11px] font-semibold text-slate-100 transition-colors"
+                        >
+                          Points Table
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const won = myTeamId && match.winnerTeamId === myTeamId;
+                          playNotifySound(won || !myTeamId ? 'victory_anthem' : 'defeat_sting');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-[11px] font-bold text-cyan-200 transition-colors"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        {myTeamId && match.winnerTeamId === myTeamId
+                          ? 'Play Victory Sound'
+                          : myTeamId && match.winnerTeamId && match.winnerTeamId !== myTeamId
+                            ? 'Play Losing Sound'
+                            : 'Play Match Sound'}
+                      </button>
+                    )
                   )}
                 </div>
               )}
@@ -2476,6 +2596,138 @@ export function MatchRoomPage({
           )}
         </section>
       )}
+
+      {/* Final Match Winner Glimpse Modal (NO victory/defeat sound — video starts automatically) */}
+      {showFinalGlimpse && match.stage === 'final' && match.status === 'completed' && (() => {
+        const winnerWrap =
+          match.winnerTeamId === homeTeam?.team.id
+            ? homeTeam
+            : match.winnerTeamId === awayTeam?.team.id
+              ? awayTeam
+              : null;
+        const dismissFinalGlimpse = (targetPath?: string) => {
+          try {
+            window.sessionStorage.setItem(`powerplay_final_glimpse_seen_${match.tournamentId}_${match.id}`, '1');
+          } catch {
+            // ignore
+          }
+          setShowFinalGlimpse(false);
+          if (targetPath) onNavigate(targetPath);
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm overflow-y-auto"
+            onClick={() => dismissFinalGlimpse()}
+          >
+            <div
+              className="relative w-full max-w-3xl rounded-2xl border border-amber-400/50 bg-[#0D1628] shadow-2xl overflow-hidden my-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => dismissFinalGlimpse()}
+                className="absolute top-3 right-3 z-10 p-2 rounded-full bg-black/70 hover:bg-black/90 text-white"
+                aria-label="Exit winner glimpse"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              <div className="p-5 sm:p-6 bg-gradient-to-br from-amber-500/20 via-[#0D1628] to-emerald-500/15 text-center space-y-4 max-h-[90vh] overflow-y-auto">
+                <div className="flex flex-col items-center gap-1.5">
+                  <Sparkles className="w-8 h-8 text-amber-300" />
+                  <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-amber-300">
+                    {data.tournamentName ?? 'Tournament'} · Final Champions
+                  </p>
+                  <h2 className="text-2xl sm:text-3xl font-extrabold text-white">
+                    {winnerWrap?.franchise.name ?? 'Tournament Champion'}
+                  </h2>
+                  {match.resultSummary && (
+                    <p className="text-xs text-slate-300">{match.resultSummary}</p>
+                  )}
+                </div>
+
+                {winnerGlimpse && !(winnerGlimpse.mimeType.startsWith('video/') && finalVideoFailed) ? (
+                  <div className="relative rounded-xl overflow-hidden border border-amber-400/45 bg-black">
+                    {winnerGlimpse.mimeType.startsWith('video/') ? (
+                      <>
+                        <video
+                          ref={finalVideoRef}
+                          src={winnerGlimpse.url}
+                          autoPlay
+                          controls
+                          loop
+                          playsInline
+                          muted={finalVideoMuted}
+                          onError={() => setFinalVideoFailed(true)}
+                          className="w-full max-h-[50vh] object-contain bg-black"
+                        />
+                        {finalVideoMuted && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const vid = finalVideoRef.current;
+                              if (vid) {
+                                vid.muted = false;
+                                setFinalVideoMuted(false);
+                                vid.play().catch(() => {});
+                              }
+                            }}
+                            className="absolute bottom-3 left-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold shadow"
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                            Tap for Video Sound
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <img
+                        src={winnerGlimpse.url}
+                        alt="Tournament Winner Glimpse"
+                        className="w-full max-h-[50vh] object-contain bg-black"
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div className="py-10 px-6 rounded-xl border border-amber-400/35 bg-amber-500/10 space-y-2">
+                    <Sparkles className="w-8 h-8 text-amber-300 mx-auto" />
+                    <p className="text-lg font-bold text-amber-100">
+                      {winnerWrap?.franchise.name ?? 'Champions'} lifted the trophy!
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      {finalVideoFailed
+                        ? 'This browser could not decode the uploaded video format. Exit below to explore tournament stats, points table, and Player of the Tournament.'
+                        : 'Exit below to view tournament stats, points table, and Player of the Tournament.'}
+                    </p>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => dismissFinalGlimpse(`/tournaments/${match.tournamentId}?tab=stats`)}
+                    className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs sm:text-sm font-bold"
+                  >
+                    Stats &amp; Player of the Tournament
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissFinalGlimpse(`/tournaments/${match.tournamentId}?tab=standings`)}
+                    className="px-4 py-2.5 rounded-xl bg-cyan-500/20 border border-cyan-400/45 hover:bg-cyan-500/30 text-cyan-100 text-xs sm:text-sm font-semibold"
+                  >
+                    Points Table
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissFinalGlimpse()}
+                    className="px-4 py-2.5 rounded-xl border border-slate-600 hover:bg-slate-800 text-slate-200 text-xs sm:text-sm font-semibold"
+                  >
+                    Exit View
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

@@ -315,6 +315,11 @@ export interface AuctionSnapshot {
   participatingFranchiseCodes?: string[];
   autoAiProxyTeamIds?: number[];
   takeoverReminders?: TakeoverReminderState[];
+  onlineHumanCount?: number;
+  requiredOnlineCount?: number;
+  waitingForOnlineOwners?: boolean;
+  awaitingCreator?: boolean;
+  pausedReason?: string | null;
   recentBids: Array<{
     id: number;
     playerId: number;
@@ -445,5 +450,22 @@ export interface ChampionshipAwards {
     ballsBowled: number;
     runsConceded: number;
     economy: number;
+  } | null;
+  playerOfTheTournament?: {
+    playerId: number;
+    playerName: string;
+    role?: string;
+    franchiseCode: string;
+    matches: number;
+    runs: number;
+    ballsFaced: number;
+    fours: number;
+    sixes: number;
+    strikeRate: number;
+    wickets: number;
+    ballsBowled: number;
+    runsConceded: number;
+    economy: number;
+    mvpPoints: number;
   } | null;
 }
